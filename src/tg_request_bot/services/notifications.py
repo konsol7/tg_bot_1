@@ -54,7 +54,7 @@ def format_owner_notification(payload: Mapping[str, object]) -> str:
         contact,
         attachments,
     )
-    if len(text) > TELEGRAM_MESSAGE_LIMIT:
+    if _telegram_length(text) > TELEGRAM_MESSAGE_LIMIT:
         text = _compose(
             request_id,
             name,
@@ -63,12 +63,16 @@ def format_owner_notification(payload: Mapping[str, object]) -> str:
             contact,
             "Ссылки на вложения находятся в Google Sheets.",
         )
-    if len(text) > TELEGRAM_MESSAGE_LIMIT:
+    if _telegram_length(text) > TELEGRAM_MESSAGE_LIMIT:
         return (
             f"Новая заявка {request_id}\n"
             "Подробности и вложения находятся в Google Sheets."
         )
     return text
+
+
+def _telegram_length(text: str) -> int:
+    return sum(2 if ord(character) > 0xFFFF else 1 for character in text)
 
 
 def _compose(

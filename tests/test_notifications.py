@@ -39,3 +39,24 @@ def test_owner_notification_stays_within_telegram_message_limit() -> None:
 
     assert len(notification) <= TELEGRAM_MESSAGE_LIMIT
     assert "Полное описание сохранено в Google Sheets" in notification
+
+
+def test_owner_notification_respects_telegram_limit_for_emoji_and_links() -> None:
+    notification = format_owner_notification(
+        {
+            "request_id": "request-3",
+            "name": "Клиент",
+            "task_description": "😀" * 1800,
+            "budget": "Не указан",
+            "deadline": "Не указан",
+            "contact_method": "phone",
+            "phone": "+123456789",
+            "attachment_links": [
+                f"https://drive.google.com/{index}/" + "x" * 500
+                for index in range(3)
+            ],
+        }
+    )
+
+    telegram_length = len(notification.encode("utf-16-le")) // 2
+    assert telegram_length <= TELEGRAM_MESSAGE_LIMIT

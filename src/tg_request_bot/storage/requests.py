@@ -326,9 +326,14 @@ class RequestRepository:
                 (_safe_error_code(error_code, "InvalidRequest"), request_id),
             )
             if result.rowcount == 0:
-                raise RequestStoreError(
-                    "The pending request could not be marked failed."
-                )
+                row = connection.execute(
+                    "SELECT status FROM requests WHERE request_id = ?",
+                    (request_id,),
+                ).fetchone()
+                if row is None or row["status"] != "failed":
+                    raise RequestStoreError(
+                        "The pending request could not be marked failed."
+                    )
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._database_path, timeout=30)

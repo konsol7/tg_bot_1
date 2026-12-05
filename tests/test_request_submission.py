@@ -237,6 +237,28 @@ async def test_invalid_file_content_is_rejected_without_drive_upload(
 
 
 @pytest.mark.asyncio
+async def test_repeated_submission_of_rejected_request_stays_rejected(
+    tmp_path: Path,
+) -> None:
+    content = b"not a pdf"
+    service, repository, drive, sheets = _service(tmp_path)
+    bot = FakeBot(content)
+    payload = _payload(content)
+
+    first = await service.submit("request-1", payload, bot)
+    repeated = await service.submit("request-1", payload, bot)
+
+    queued = repository.get("request-1")
+    assert first.status == "rejected"
+    assert repeated.status == "rejected"
+    assert queued is not None
+    assert queued.status == "failed"
+    assert queued.payload == {}
+    assert drive.folder_calls == 0
+    assert sheets.saved == []
+
+
+@pytest.mark.asyncio
 async def test_notification_failure_retries_without_adding_a_second_sheet_row(
     tmp_path: Path,
 ) -> None:

@@ -465,6 +465,26 @@ async def test_confirm_submits_request_and_clears_state(state: FSMContext) -> No
 
 
 @pytest.mark.asyncio
+async def test_confirm_queued_request_tells_client_not_to_resubmit(
+    state: FSMContext,
+) -> None:
+    await fill_to_contact(state)
+    await handle_contact_method(message("Telegram"), state)
+    await handle_attachment_action(message("Пропустить вложения"), state)
+    submission_service = SimpleNamespace(
+        submit=AsyncMock(return_value=SubmissionResult("queued"))
+    )
+    response = message("Отправить заявку", bot=object())
+
+    await handle_review(response, state, submission_service)
+
+    answer = response.answer.await_args.args[0].lower()
+    assert "принята в очередь" in answer
+    assert "повторно отправлять заявку не нужно" in answer
+    assert await state.get_state() is None
+
+
+@pytest.mark.asyncio
 async def test_cancel_clears_the_request(state: FSMContext) -> None:
     await fill_to_contact(state)
     response = message("/cancel")
