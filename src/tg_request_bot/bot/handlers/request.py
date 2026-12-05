@@ -1,3 +1,7 @@
+import logging
+import sqlite3
+from uuid import uuid4
+
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -34,8 +38,15 @@ from tg_request_bot.services.request_flow import (
     validate_name,
     validate_task_description,
 )
+from tg_request_bot.services.request_submission import (
+    RequestSubmissionService,
+    build_request_payload,
+    new_submission_timestamp,
+)
+from tg_request_bot.storage.requests import RequestStoreError
 
 router = Router(name="request")
+logger = logging.getLogger(__name__)
 
 _EDIT_TARGETS = {
     "Имя": RequestStates.name,
@@ -463,7 +474,11 @@ async def handle_attachment_action(message: Message, state: FSMContext) -> None:
 
 
 @router.message(RequestStates.review)
-async def handle_review(message: Message, state: FSMContext) -> None:
+async def handle_review(
+    message: Message,
+    state: FSMContext,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
     value = message.text or ""
     if value == "Изменить данные":
         await state.set_state(RequestStates.edit_field)
@@ -476,11 +491,77 @@ async def handle_review(message: Message, state: FSMContext) -> None:
         await cancel_request(message, state)
         return
     if value == "Отправить заявку":
-        await message.answer(
-            "На этом этапе заявка ещё не отправлена: сохранение будет "
-            "подключено на следующих этапах. Ваши данные не сохранены в таблицу.",
-            reply_markup=review_keyboard(),
+        if submission_service is None:
+            await message.answer(
+                "Сохранение заявки не настроено. Заявка не отправлена, "
+                "данные не переданы.",
+                reply_markup=review_keyboard(),
+            )
+            return
+
+        data = await state.get_data()
+        request_id = data.get("submission_id")
+        if not isinstance(request_id, str) or not request_id:
+            request_id = str(uuid4())
+        created_at = data.get("submission_created_at")
+        if not isinstance(created_at, str) or not created_at:
+            created_at = new_submission_timestamp()
+        await state.update_data(
+            submission_id=request_id,
+            submission_created_at=created_at,
         )
+        data = await state.get_data()
+        try:
+            payload = build_request_payload(data, request_id, created_at)
+        except ValueError:
+            await message.answer(
+                "Не удалось проверить данные заявки. Проверьте поля и вложения.",
+                reply_markup=review_keyboard(),
+            )
+            return
+
+        try:
+            result = await submission_service.submit(
+                request_id,
+                payload,
+                message.bot,
+            )
+        except (RequestStoreError, sqlite3.Error) as error:
+            logger.warning(
+                "Could not persist request %s (%s).",
+                request_id,
+                type(error).__name__,
+            )
+            await message.answer(
+                "Не удалось подтвердить сохранение заявки. Данные остались "
+                "в анкете; попробуйте ещё раз позже.",
+                reply_markup=review_keyboard(),
+            )
+            return
+
+        if result.status == "rejected":
+            await state.update_data(
+                submission_id=None,
+                submission_created_at=None,
+            )
+            await message.answer(
+                f"Заявка не отправлена: {result.message or 'вложение не прошло проверку.'} "
+                "Исправьте вложения и отправьте заявку ещё раз.",
+                reply_markup=review_keyboard(),
+            )
+            return
+
+        if result.status == "queued":
+            response = (
+                f"Заявка {request_id} принята в очередь и сохранена локально. "
+                "Не удалось завершить синхронизацию с Google; система повторит "
+                "попытку автоматически. "
+                "Повторно отправлять заявку не нужно."
+            )
+        else:
+            response = f"Заявка {request_id} сохранена. Спасибо!"
+        await message.answer(response, reply_markup=ReplyKeyboardRemove())
+        await state.clear()
         return
     if value not in REVIEW_OPTIONS:
         await message.answer(

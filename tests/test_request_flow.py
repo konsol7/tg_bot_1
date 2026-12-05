@@ -33,6 +33,7 @@ from tg_request_bot.services.request_flow import (
     validate_name,
     validate_task_description,
 )
+from tg_request_bot.services.request_submission import SubmissionResult
 from tg_request_bot.services.attachments import (
     AttachmentValidationError,
     append_attachment,
@@ -72,6 +73,7 @@ def message(
     username: str | None = "client",
     user_id: int = 10,
     contact=None,
+    bot=None,
 ):
     return SimpleNamespace(
         text=text,
@@ -83,6 +85,7 @@ def message(
         ),
         photo=None,
         document=None,
+        bot=bot,
         answer=AsyncMock(),
     )
 
@@ -315,6 +318,7 @@ def test_dispatcher_injects_settings_and_serializes_user_updates(
     dispatcher = create_dispatcher(settings)
 
     assert dispatcher["settings"] is settings
+    assert dispatcher["submission_service"] is None
     assert isinstance(dispatcher.fsm.events_isolation, SimpleEventIsolation)
     assert len(dispatcher.sub_routers) == 1
     assert dispatcher.sub_routers[0].message.handlers
@@ -435,8 +439,29 @@ async def test_confirm_does_not_claim_request_was_saved(state: FSMContext) -> No
     await handle_review(response, state)
 
     assert await state.get_state() == RequestStates.review.state
-    assert "заявка ещё не отправлена" in response.answer.await_args.args[0]
-    assert "не сохранены в таблицу" in response.answer.await_args.args[0]
+    answer = response.answer.await_args.args[0].lower()
+    assert "сохранение заявки не настроено" in answer
+    assert "данные не переданы" in answer
+
+
+@pytest.mark.asyncio
+async def test_confirm_submits_request_and_clears_state(state: FSMContext) -> None:
+    await fill_to_contact(state)
+    await handle_contact_method(message("Telegram"), state)
+    await handle_attachment_action(message("Пропустить вложения"), state)
+    submission_service = SimpleNamespace(
+        submit=AsyncMock(return_value=SubmissionResult("saved"))
+    )
+    response = message("Отправить заявку", bot=object())
+
+    await handle_review(response, state, submission_service)
+
+    submitted_id, payload, _ = submission_service.submit.await_args.args
+    assert submitted_id == payload["request_id"]
+    assert payload["name"] == "Анна"
+    assert payload["attachments"] == []
+    assert await state.get_state() is None
+    assert "сохранена" in response.answer.await_args.args[0]
 
 
 @pytest.mark.asyncio

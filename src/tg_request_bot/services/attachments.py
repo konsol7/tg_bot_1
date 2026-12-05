@@ -1,6 +1,8 @@
 import ntpath
 import re
 import unicodedata
+import zipfile
+from io import BytesIO
 from pathlib import PurePosixPath
 from typing import Literal, TypedDict
 
@@ -131,6 +133,42 @@ def append_attachment(
     return [*attachments, attachment]
 
 
+def validate_file_content(file_name: str, content: bytes) -> None:
+    if not content:
+        raise AttachmentValidationError("Файл пустой.")
+
+    extension = PurePosixPath(file_name).suffix.lower()
+    valid = False
+    if extension in {".jpg", ".jpeg"}:
+        valid = content.startswith(b"\xff\xd8\xff")
+    elif extension == ".png":
+        valid = content.startswith(b"\x89PNG\r\n\x1a\n")
+    elif extension == ".webp":
+        valid = (
+            len(content) >= 12
+            and content.startswith(b"RIFF")
+            and content[8:12] == b"WEBP"
+        )
+    elif extension == ".pdf":
+        valid = content.startswith(b"%PDF-")
+    elif extension == ".rtf":
+        valid = content.lstrip().startswith(b"{\\rtf")
+    elif extension in {".doc", ".xls", ".ppt"}:
+        valid = content.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    elif extension in {".docx", ".xlsx", ".pptx"}:
+        valid = _valid_office_archive(extension, content)
+    elif extension in {".odt", ".ods"}:
+        valid = _valid_open_document_archive(extension, content)
+    elif extension in {".csv", ".txt"}:
+        valid = _valid_text_content(content)
+
+    if not valid:
+        raise AttachmentValidationError(
+            "Содержимое файла не соответствует его расширению. "
+            "Удалите файл и отправьте корректный документ."
+        )
+
+
 def _validate_size(file_size: int, max_size: int) -> None:
     if file_size <= 0:
         raise AttachmentValidationError("Размер файла должен быть больше нуля.")
@@ -159,6 +197,47 @@ def _safe_file_name(value: str) -> str:
         else:
             cleaned = f"{stem[: 128 - len(extension)]}{extension}"
     return cleaned
+
+
+def _valid_office_archive(extension: str, content: bytes) -> bool:
+    required_members = {
+        ".docx": {"[Content_Types].xml", "word/document.xml"},
+        ".xlsx": {"[Content_Types].xml", "xl/workbook.xml"},
+        ".pptx": {"[Content_Types].xml", "ppt/presentation.xml"},
+    }[extension]
+    try:
+        with zipfile.ZipFile(BytesIO(content)) as archive:
+            members = archive.namelist()
+    except (OSError, zipfile.BadZipFile):
+        return False
+    return len(members) <= 10000 and required_members.issubset(members)
+
+
+def _valid_open_document_archive(extension: str, content: bytes) -> bool:
+    expected_mimetype = {
+        ".odt": b"application/vnd.oasis.opendocument.text",
+        ".ods": b"application/vnd.oasis.opendocument.spreadsheet",
+    }[extension]
+    try:
+        with zipfile.ZipFile(BytesIO(content)) as archive:
+            mimetype = archive.getinfo("mimetype")
+            if mimetype.file_size > 128:
+                return False
+            return (
+                "META-INF/manifest.xml" in archive.namelist()
+                and archive.read("mimetype") == expected_mimetype
+            )
+    except (KeyError, OSError, zipfile.BadZipFile):
+        return False
+
+
+def _valid_text_content(content: bytes) -> bool:
+    if b"\x00" in content:
+        return False
+    return all(
+        character >= 32 or character in {9, 10, 13}
+        for character in content
+    )
 
 
 def _file_word(count: int) -> str:

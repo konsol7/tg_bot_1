@@ -1,0 +1,345 @@
+import asyncio
+import logging
+import sqlite3
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
+from typing import BinaryIO, Literal, Protocol
+
+from tg_request_bot.integrations.errors import GoogleIntegrationError
+from tg_request_bot.services.attachments import (
+    AttachmentMetadata,
+    AttachmentValidationError,
+    validate_file_content,
+)
+from tg_request_bot.storage.requests import (
+    QueuedRequest,
+    RequestRepository,
+    RequestStoreError,
+)
+
+logger = logging.getLogger(__name__)
+
+SubmissionStatus = Literal["saved", "queued", "rejected"]
+
+
+class TelegramFile(Protocol):
+    file_path: str | None
+
+
+class TelegramFileClient(Protocol):
+    async def get_file(
+        self,
+        file_id: str,
+        request_timeout: int | None = None,
+    ) -> TelegramFile: ...
+
+    async def download_file(
+        self,
+        file_path: str | Path,
+        destination: BinaryIO | Path | str | None = None,
+        timeout: int = 30,
+        chunk_size: int = 65536,
+        seek: bool = True,
+    ) -> BinaryIO | None: ...
+
+
+class DriveClient(Protocol):
+    def ensure_request_folder(self, request_id: str) -> str: ...
+
+    def upload_attachment(
+        self,
+        request_id: str,
+        folder_id: str,
+        attachment: AttachmentMetadata,
+        content: bytes,
+    ) -> str: ...
+
+
+class SheetsClient(Protocol):
+    def append_request(
+        self,
+        request_id: str,
+        payload: Mapping[str, object],
+        attachment_links: Sequence[str],
+    ) -> bool: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SubmissionResult:
+    status: SubmissionStatus
+    message: str | None = None
+
+
+class SubmissionSyncError(RuntimeError):
+    """Raised when Telegram file retrieval cannot be completed."""
+
+
+class RequestSubmissionService:
+    def __init__(
+        self,
+        repository: RequestRepository,
+        drive: DriveClient,
+        sheets: SheetsClient,
+        *,
+        max_file_size_mb: int,
+        retry_interval_seconds: int = 30,
+    ) -> None:
+        self._repository = repository
+        self._drive = drive
+        self._sheets = sheets
+        self._max_file_size = max_file_size_mb * 1024 * 1024
+        self._retry_interval_seconds = retry_interval_seconds
+        self._sync_lock = asyncio.Lock()
+
+    async def submit(
+        self,
+        request_id: str,
+        payload: dict[str, object],
+        bot: TelegramFileClient,
+    ) -> SubmissionResult:
+        await asyncio.to_thread(self._repository.enqueue, request_id, payload)
+        async with self._sync_lock:
+            try:
+                await self._synchronize_locked(request_id, bot)
+            except AttachmentValidationError as error:
+                await asyncio.to_thread(
+                    self._repository.mark_failed,
+                    request_id,
+                    type(error).__name__,
+                )
+                return SubmissionResult("rejected", str(error))
+            except (GoogleIntegrationError, SubmissionSyncError) as error:
+                await asyncio.to_thread(
+                    self._repository.schedule_retry,
+                    request_id,
+                    type(error).__name__,
+                )
+                logger.warning(
+                    "Request %s queued after synchronization failure (%s): %s",
+                    request_id,
+                    type(error).__name__,
+                    error,
+                )
+                return SubmissionResult("queued")
+        return SubmissionResult("saved")
+
+    async def sync_pending(self, bot: TelegramFileClient) -> None:
+        requests = await asyncio.to_thread(self._repository.list_pending)
+        for request in requests:
+            async with self._sync_lock:
+                await self._sync_queued_request(request, bot)
+
+    async def retry_pending_forever(self, bot: TelegramFileClient) -> None:
+        while True:
+            try:
+                await self.sync_pending(bot)
+            except (RequestStoreError, sqlite3.Error) as error:
+                logger.error(
+                    "Request queue polling failed (%s).",
+                    type(error).__name__,
+                )
+            await asyncio.sleep(self._retry_interval_seconds)
+
+    async def _sync_queued_request(
+        self,
+        request: QueuedRequest,
+        bot: TelegramFileClient,
+    ) -> None:
+        try:
+            await self._synchronize_locked(request.request_id, bot)
+        except AttachmentValidationError as error:
+            await asyncio.to_thread(
+                self._repository.mark_failed,
+                request.request_id,
+                type(error).__name__,
+            )
+            logger.warning(
+                "Request %s failed attachment validation (%s).",
+                request.request_id,
+                type(error).__name__,
+            )
+        except (GoogleIntegrationError, SubmissionSyncError) as error:
+            await asyncio.to_thread(
+                self._repository.schedule_retry,
+                request.request_id,
+                type(error).__name__,
+            )
+            logger.warning(
+                "Request %s synchronization will retry (%s): %s",
+                request.request_id,
+                type(error).__name__,
+                error,
+            )
+
+    async def _synchronize_locked(
+        self,
+        request_id: str,
+        bot: TelegramFileClient,
+    ) -> None:
+        request = await asyncio.to_thread(self._repository.get, request_id)
+        if request is None:
+            raise RuntimeError("The queued request does not exist.")
+        if request.status == "completed":
+            return
+        if request.status == "failed":
+            raise AttachmentValidationError(
+                "Эта заявка уже отклонена из-за некорректного вложения."
+            )
+
+        payload = request.payload
+        raw_attachments = payload.get("attachments", [])
+        if not isinstance(raw_attachments, list):
+            raise AttachmentValidationError(
+                "Список вложений заявки имеет неверный формат."
+            )
+
+        downloaded: list[tuple[AttachmentMetadata, bytes]] = []
+        for raw_attachment in raw_attachments:
+            attachment = _attachment_metadata(raw_attachment)
+            content = await self._download_attachment(bot, attachment)
+            if len(content) > self._max_file_size:
+                raise AttachmentValidationError(
+                    "Файл после скачивания превысил допустимый размер."
+                )
+            if len(content) != attachment["file_size"]:
+                raise AttachmentValidationError(
+                    "Размер скачанного файла не совпал с размером при отправке."
+                )
+            validate_file_content(attachment["file_name"], content)
+            downloaded.append((attachment, content))
+
+        attachment_links: list[str] = []
+        if downloaded:
+            folder_id = await asyncio.to_thread(
+                self._drive.ensure_request_folder,
+                request_id,
+            )
+            for attachment, content in downloaded:
+                link = await asyncio.to_thread(
+                    self._drive.upload_attachment,
+                    request_id,
+                    folder_id,
+                    attachment,
+                    content,
+                )
+                attachment_links.append(link)
+
+        await asyncio.to_thread(
+            self._sheets.append_request,
+            request_id,
+            payload,
+            attachment_links,
+        )
+        await asyncio.to_thread(self._repository.mark_completed, request_id)
+
+    async def _download_attachment(
+        self,
+        bot: TelegramFileClient,
+        attachment: AttachmentMetadata,
+    ) -> bytes:
+        try:
+            telegram_file = await bot.get_file(attachment["file_id"])
+            if not telegram_file.file_path:
+                raise SubmissionSyncError(
+                    "Telegram did not return a file path for an attachment."
+                )
+            buffer = BytesIO()
+            await bot.download_file(
+                telegram_file.file_path,
+                destination=buffer,
+                timeout=60,
+            )
+        except SubmissionSyncError:
+            raise
+        except Exception as error:
+            raise SubmissionSyncError(
+                "Could not download an attachment from Telegram."
+            ) from error
+        return buffer.getvalue()
+
+
+def build_request_payload(
+    data: Mapping[str, object],
+    request_id: str,
+    created_at: str,
+) -> dict[str, object]:
+    required_text_fields = (
+        "name",
+        "task_description",
+        "budget",
+        "deadline",
+        "contact_method",
+    )
+    payload: dict[str, object] = {
+        "request_id": request_id,
+        "created_at": created_at,
+    }
+    for field in required_text_fields:
+        value = data.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Request field {field} is missing or invalid.")
+        payload[field] = value.strip()
+
+    for field in ("phone", "email", "telegram_username"):
+        value = data.get(field)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"Request field {field} is invalid.")
+        payload[field] = value
+
+    telegram_id = data.get("telegram_id")
+    if telegram_id is not None and (
+        not isinstance(telegram_id, int) or isinstance(telegram_id, bool)
+    ):
+        raise ValueError("Request field telegram_id is invalid.")
+    payload["telegram_id"] = telegram_id
+
+    attachments = data.get("attachments", [])
+    if not isinstance(attachments, list):
+        raise ValueError("Request attachments must be a list.")
+    payload["attachments"] = [
+        _attachment_metadata(attachment) for attachment in attachments
+    ]
+    return payload
+
+
+def new_submission_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _attachment_metadata(value: object) -> AttachmentMetadata:
+    if not isinstance(value, Mapping):
+        raise AttachmentValidationError("Метаданные вложения имеют неверный формат.")
+    file_id = value.get("file_id")
+    file_unique_id = value.get("file_unique_id")
+    file_name = value.get("file_name")
+    file_size = value.get("file_size")
+    mime_type = value.get("mime_type")
+    kind = value.get("kind")
+    if (
+        not isinstance(file_id, str)
+        or not file_id
+        or not isinstance(file_unique_id, str)
+        or not file_unique_id
+        or not isinstance(file_name, str)
+        or not file_name
+        or "/" in file_name
+        or "\\" in file_name
+        or not isinstance(file_size, int)
+        or isinstance(file_size, bool)
+        or file_size <= 0
+        or not isinstance(mime_type, str)
+        or not mime_type
+        or kind not in {"photo", "document"}
+    ):
+        raise AttachmentValidationError("Метаданные вложения имеют неверный формат.")
+    return {
+        "file_id": file_id,
+        "file_unique_id": file_unique_id,
+        "file_name": file_name,
+        "file_size": file_size,
+        "mime_type": mime_type,
+        "kind": kind,
+    }
