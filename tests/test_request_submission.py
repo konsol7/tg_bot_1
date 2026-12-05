@@ -66,6 +66,8 @@ class FakeBot:
     def __init__(self, content: bytes) -> None:
         self.content = content
         self.requested_file_ids: list[str] = []
+        self.notifications: list[tuple[int, str]] = []
+        self.fail_notifications = False
 
     async def get_file(
         self,
@@ -91,6 +93,12 @@ class FakeBot:
         assert seek is True
         destination.write(self.content)
         return destination
+
+    async def send_message(self, chat_id: int, text: str) -> object:
+        if self.fail_notifications:
+            raise RuntimeError("Simulated Telegram notification failure.")
+        self.notifications.append((chat_id, text))
+        return object()
 
 
 def _payload(file_content: bytes | None = None) -> dict[str, object]:
@@ -135,6 +143,7 @@ def _service(
         repository,
         drive,
         sheets,
+        owner_telegram_id=123456,
         max_file_size_mb=20,
     )
     return service, repository, drive, sheets
@@ -162,6 +171,9 @@ async def test_submission_downloads_and_checks_files_before_saving(
     assert drive.uploaded_contents == [content]
     assert sheets.saved == ["request-1"]
     assert bot.requested_file_ids == ["telegram-id"]
+    assert len(bot.notifications) == 1
+    assert bot.notifications[0][0] == 123456
+    assert "Новая заявка request-1" in bot.notifications[0][1]
     assert sheets.attachment_links == [
         ["https://drive.google.com/request-1/folder-request-1"]
     ]
@@ -191,12 +203,15 @@ async def test_google_failure_keeps_request_in_retry_queue(
             ("2000-01-01T00:00:00+00:00", "request-1"),
         )
 
-    await service.sync_pending(FakeBot(b""))
+    bot = FakeBot(b"")
+    await service.sync_pending(bot)
 
     completed = repository.get("request-1")
     assert completed is not None
     assert completed.status == "completed"
+    assert completed.owner_notified_at is not None
     assert sheets.saved == ["request-1"]
+    assert len(bot.notifications) == 1
 
 
 @pytest.mark.asyncio
@@ -219,3 +234,38 @@ async def test_invalid_file_content_is_rejected_without_drive_upload(
     assert drive.folder_calls == 0
     assert drive.uploaded == []
     assert sheets.saved == []
+
+
+@pytest.mark.asyncio
+async def test_notification_failure_retries_without_adding_a_second_sheet_row(
+    tmp_path: Path,
+) -> None:
+    service, repository, _, sheets = _service(tmp_path)
+    bot = FakeBot(b"")
+    bot.fail_notifications = True
+
+    result = await service.submit("request-1", _payload(), bot)
+
+    pending = repository.get("request-1")
+    assert result.status == "saved"
+    assert pending is not None
+    assert pending.status == "completed"
+    assert pending.owner_notified_at is None
+    assert pending.notification_attempts == 1
+    assert sheets.saved == ["request-1"]
+
+    bot.fail_notifications = False
+    with sqlite3.connect(tmp_path / "requests.sqlite3") as connection:
+        connection.execute(
+            "UPDATE requests SET next_notification_at = ? WHERE request_id = ?",
+            ("2000-01-01T00:00:00+00:00", "request-1"),
+        )
+
+    await service.sync_owner_notifications(bot)
+
+    notified = repository.get("request-1")
+    assert notified is not None
+    assert notified.owner_notified_at is not None
+    assert notified.payload == {}
+    assert len(bot.notifications) == 1
+    assert sheets.saved == ["request-1"]

@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -35,12 +36,60 @@ def test_request_queue_marks_completed_requests_as_not_pending(
     repository.initialize()
     repository.enqueue("request-2", {"name": "Клиент"})
 
-    repository.mark_completed("request-2")
+    repository.mark_completed("request-2", [])
 
     queued = repository.get("request-2")
     assert queued is not None
     assert queued.status == "completed"
-    assert queued.payload == {}
+    assert queued.payload["attachment_links"] == []
     assert repository.list_pending() == []
+    assert len(repository.list_notifications_pending()) == 1
+
+    repository.mark_owner_notified("request-2")
+    queued = repository.get("request-2")
+    assert queued is not None
+    assert queued.owner_notified_at is not None
+    assert queued.payload == {}
+    assert repository.list_notifications_pending() == []
 
     repository.enqueue("request-2", {"name": "Клиент"})
+
+
+def test_repository_migrates_existing_stage5_queue(tmp_path: Path) -> None:
+    database_path = tmp_path / "requests.sqlite3"
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            """
+            CREATE TABLE requests (
+                request_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT NOT NULL,
+                last_error_code TEXT,
+                completed_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO requests (
+                request_id, payload_json, payload_hash, status,
+                next_attempt_at, completed_at, created_at
+            ) VALUES ('old-request', '{}', 'hash', 'completed',
+                '2026-12-05T10:00:00+00:00',
+                '2026-12-05T10:00:00+00:00',
+                '2026-12-05T10:00:00+00:00')
+            """
+        )
+
+    repository = RequestRepository(database_path)
+    repository.initialize()
+
+    migrated = repository.get("old-request")
+    assert migrated is not None
+    assert migrated.status == "completed"
+    assert migrated.owner_notified_at == "2026-12-05T10:00:00+00:00"
+    assert repository.list_notifications_pending() == []

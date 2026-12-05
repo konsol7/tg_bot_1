@@ -31,6 +31,7 @@ async def _run() -> None:
         repository,
         GoogleDriveClient(drive_service, settings.google_drive_folder_id),
         GoogleSheetsClient(sheets_service, settings.google_sheet_id),
+        owner_telegram_id=settings.owner_telegram_id,
         max_file_size_mb=settings.max_file_size_mb,
     )
     bot = Bot(token=settings.bot_token)

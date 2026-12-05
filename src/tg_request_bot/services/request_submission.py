@@ -14,6 +14,7 @@ from tg_request_bot.services.attachments import (
     AttachmentValidationError,
     validate_file_content,
 )
+from tg_request_bot.services.notifications import format_owner_notification
 from tg_request_bot.storage.requests import (
     QueuedRequest,
     RequestRepository,
@@ -44,6 +45,8 @@ class TelegramFileClient(Protocol):
         chunk_size: int = 65536,
         seek: bool = True,
     ) -> BinaryIO | None: ...
+
+    async def send_message(self, chat_id: int, text: str) -> object: ...
 
 
 class DriveClient(Protocol):
@@ -84,12 +87,14 @@ class RequestSubmissionService:
         drive: DriveClient,
         sheets: SheetsClient,
         *,
+        owner_telegram_id: int,
         max_file_size_mb: int,
         retry_interval_seconds: int = 30,
     ) -> None:
         self._repository = repository
         self._drive = drive
         self._sheets = sheets
+        self._owner_telegram_id = owner_telegram_id
         self._max_file_size = max_file_size_mb * 1024 * 1024
         self._retry_interval_seconds = retry_interval_seconds
         self._sync_lock = asyncio.Lock()
@@ -124,6 +129,7 @@ class RequestSubmissionService:
                     error,
                 )
                 return SubmissionResult("queued")
+            await self._notify_owner_locked(request_id, bot)
         return SubmissionResult("saved")
 
     async def sync_pending(self, bot: TelegramFileClient) -> None:
@@ -131,6 +137,19 @@ class RequestSubmissionService:
         for request in requests:
             async with self._sync_lock:
                 await self._sync_queued_request(request, bot)
+        await self.sync_owner_notifications(bot)
+
+    async def sync_owner_notifications(self, bot: TelegramFileClient) -> None:
+        requests = await asyncio.to_thread(
+            self._repository.list_notifications_pending
+        )
+        for request in requests:
+            async with self._sync_lock:
+                await self._notify_owner_locked(
+                    request.request_id,
+                    bot,
+                    allow_retry=True,
+                )
 
     async def retry_pending_forever(self, bot: TelegramFileClient) -> None:
         while True:
@@ -233,7 +252,79 @@ class RequestSubmissionService:
             payload,
             attachment_links,
         )
-        await asyncio.to_thread(self._repository.mark_completed, request_id)
+        await asyncio.to_thread(
+            self._repository.mark_completed,
+            request_id,
+            attachment_links,
+        )
+
+    async def _notify_owner_locked(
+        self,
+        request_id: str,
+        bot: TelegramFileClient,
+        *,
+        allow_retry: bool = False,
+    ) -> None:
+        request = await asyncio.to_thread(self._repository.get, request_id)
+        if (
+            request is None
+            or request.status != "completed"
+            or request.owner_notified_at is not None
+            or (request.notification_attempts > 0 and not allow_retry)
+        ):
+            return
+
+        notification = format_owner_notification(request.payload)
+        try:
+            await asyncio.wait_for(
+                bot.send_message(self._owner_telegram_id, notification),
+                timeout=15,
+            )
+        except Exception as error:
+            await self._schedule_notification_retry(
+                request_id,
+                type(error).__name__,
+            )
+            logger.warning(
+                "Owner notification for request %s will retry (%s).",
+                request_id,
+                type(error).__name__,
+            )
+            return
+
+        try:
+            await asyncio.to_thread(
+                self._repository.mark_owner_notified,
+                request_id,
+            )
+        except (RequestStoreError, sqlite3.Error) as error:
+            logger.error(
+                "Owner notification for request %s was sent but not marked (%s).",
+                request_id,
+                type(error).__name__,
+            )
+            await self._schedule_notification_retry(
+                request_id,
+                type(error).__name__,
+            )
+
+    async def _schedule_notification_retry(
+        self,
+        request_id: str,
+        error_code: str,
+    ) -> None:
+        try:
+            await asyncio.to_thread(
+                self._repository.schedule_notification_retry,
+                request_id,
+                error_code,
+            )
+        except (RequestStoreError, sqlite3.Error) as error:
+            logger.error(
+                "Could not schedule owner notification retry for request %s (%s).",
+                request_id,
+                type(error).__name__,
+            )
 
     async def _download_attachment(
         self,

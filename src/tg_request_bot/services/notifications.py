@@ -1,0 +1,94 @@
+from collections.abc import Mapping
+
+TELEGRAM_MESSAGE_LIMIT = 4096
+_DESCRIPTION_LIMIT = 1800
+
+
+def format_owner_notification(payload: Mapping[str, object]) -> str:
+    request_id = _text(payload.get("request_id"), "неизвестен")
+    name = _text(payload.get("name"), "не указано")
+    description = _text(payload.get("task_description"), "не указано")
+    if len(description) > _DESCRIPTION_LIMIT:
+        description = (
+            description[:_DESCRIPTION_LIMIT]
+            + "…\n(Полное описание сохранено в Google Sheets.)"
+        )
+
+    contact_method = _text(payload.get("contact_method"), "не указан")
+    if contact_method == "email":
+        contact = f"Email: {_text(payload.get('email'), 'не указан')}"
+    elif contact_method == "phone":
+        contact = f"Телефон: {_text(payload.get('phone'), 'не указан')}"
+    elif contact_method == "telegram":
+        username = payload.get("telegram_username")
+        telegram_id = payload.get("telegram_id")
+        contact = (
+            f"Telegram ID: {_text(telegram_id, 'не указан')}"
+            + (
+                f"\nTelegram username: @{str(username).lstrip('@')}"
+                if isinstance(username, str) and username
+                else ""
+            )
+        )
+        phone = payload.get("phone")
+        if isinstance(phone, str) and phone:
+            contact += f"\nТелефон: {phone}"
+    else:
+        contact = contact_method
+
+    raw_links = payload.get("attachment_links", [])
+    if not isinstance(raw_links, list) or any(
+        not isinstance(link, str) for link in raw_links
+    ):
+        raise ValueError("Request attachment links are invalid.")
+    attachments = (
+        "\n".join(f"- {link}" for link in raw_links)
+        if raw_links
+        else "нет"
+    )
+    text = _compose(
+        request_id,
+        name,
+        description,
+        payload,
+        contact,
+        attachments,
+    )
+    if len(text) > TELEGRAM_MESSAGE_LIMIT:
+        text = _compose(
+            request_id,
+            name,
+            description[:800] + "…",
+            payload,
+            contact,
+            "Ссылки на вложения находятся в Google Sheets.",
+        )
+    if len(text) > TELEGRAM_MESSAGE_LIMIT:
+        return (
+            f"Новая заявка {request_id}\n"
+            "Подробности и вложения находятся в Google Sheets."
+        )
+    return text
+
+
+def _compose(
+    request_id: str,
+    name: str,
+    description: str,
+    payload: Mapping[str, object],
+    contact: str,
+    attachments: str,
+) -> str:
+    return (
+        f"Новая заявка {request_id}\n\n"
+        f"Имя: {name}\n"
+        f"Задача: {description}\n"
+        f"Бюджет: {_text(payload.get('budget'), 'не указан')}\n"
+        f"Желаемый срок: {_text(payload.get('deadline'), 'не указан')}\n"
+        f"Связь:\n{contact}\n"
+        f"Вложения:\n{attachments}"
+    )
+
+
+def _text(value: object, fallback: str) -> str:
+    return str(value) if value is not None else fallback
