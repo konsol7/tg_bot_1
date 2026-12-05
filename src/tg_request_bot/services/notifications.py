@@ -41,11 +41,23 @@ def format_owner_notification(payload: Mapping[str, object]) -> str:
         not isinstance(link, str) for link in raw_links
     ):
         raise ValueError("Request attachment links are invalid.")
-    attachments = (
-        "\n".join(f"- {link}" for link in raw_links)
-        if raw_links
-        else "нет"
-    )
+    raw_attachments = payload.get("attachments", [])
+    if not isinstance(raw_attachments, list):
+        raise ValueError("Request attachment metadata is invalid.")
+    names = [
+        _text(item.get("file_name"), "файл")
+        for item in raw_attachments
+        if isinstance(item, Mapping)
+    ]
+    if raw_links:
+        attachments = "\n".join(f"- {link}" for link in raw_links)
+    elif names:
+        attachments = (
+            "Будут отправлены отдельными сообщениями в Telegram:\n"
+            + "\n".join(f"- {name}" for name in names)
+        )
+    else:
+        attachments = "нет"
     text = _compose(
         request_id,
         name,

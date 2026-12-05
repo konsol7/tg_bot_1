@@ -8,24 +8,17 @@ from tg_request_bot.config import Settings
 from .errors import GoogleIntegrationError
 
 _SCOPES = (
-    "https://www.googleapis.com/auth/drive",
     "https://www.googleapis.com/auth/spreadsheets",
 )
 
 
-def build_google_services(settings: Settings) -> tuple[Resource, Resource]:
+def build_google_sheets_service(settings: Settings) -> Resource:
     try:
         credentials = service_account.Credentials.from_service_account_file(
             str(settings.google_service_account_file),
             scopes=_SCOPES,
         )
-        drive = build(
-            "drive",
-            "v3",
-            http=_authorized_http(credentials),
-            cache_discovery=False,
-        )
-        sheets = build(
+        return build(
             "sheets",
             "v4",
             http=_authorized_http(credentials),
@@ -33,9 +26,8 @@ def build_google_services(settings: Settings) -> tuple[Resource, Resource]:
         )
     except Exception as error:
         raise GoogleIntegrationError(
-            "Could not initialize Google API clients."
+            "Could not initialize the Google Sheets API client."
         ) from error
-    return drive, sheets
 
 
 def _authorized_http(credentials: service_account.Credentials) -> AuthorizedHttp:

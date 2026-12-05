@@ -8,6 +8,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Literal, Protocol
 
+from aiogram.types import FSInputFile
+
 from tg_request_bot.integrations.errors import GoogleIntegrationError
 from tg_request_bot.services.attachments import (
     AttachmentMetadata,
@@ -15,6 +17,10 @@ from tg_request_bot.services.attachments import (
     validate_file_content,
 )
 from tg_request_bot.services.notifications import format_owner_notification
+from tg_request_bot.storage.attachments import (
+    AttachmentStorageError,
+    LocalAttachmentStore,
+)
 from tg_request_bot.storage.requests import (
     QueuedRequest,
     RequestRepository,
@@ -48,17 +54,12 @@ class TelegramFileClient(Protocol):
 
     async def send_message(self, chat_id: int, text: str) -> object: ...
 
-
-class DriveClient(Protocol):
-    def ensure_request_folder(self, request_id: str) -> str: ...
-
-    def upload_attachment(
+    async def send_document(
         self,
-        request_id: str,
-        folder_id: str,
-        attachment: AttachmentMetadata,
-        content: bytes,
-    ) -> str: ...
+        chat_id: int,
+        document: FSInputFile,
+        caption: str,
+    ) -> object: ...
 
 
 class SheetsClient(Protocol):
@@ -84,16 +85,16 @@ class RequestSubmissionService:
     def __init__(
         self,
         repository: RequestRepository,
-        drive: DriveClient,
         sheets: SheetsClient,
+        attachment_store: LocalAttachmentStore,
         *,
         owner_telegram_id: int,
         max_file_size_mb: int,
         retry_interval_seconds: int = 30,
     ) -> None:
         self._repository = repository
-        self._drive = drive
         self._sheets = sheets
+        self._attachment_store = attachment_store
         self._owner_telegram_id = owner_telegram_id
         self._max_file_size = max_file_size_mb * 1024 * 1024
         self._retry_interval_seconds = retry_interval_seconds
@@ -110,13 +111,28 @@ class RequestSubmissionService:
             try:
                 await self._synchronize_locked(request_id, bot)
             except AttachmentValidationError as error:
+                try:
+                    await asyncio.to_thread(
+                        self._attachment_store.discard_request,
+                        request_id,
+                    )
+                except AttachmentStorageError as cleanup_error:
+                    logger.error(
+                        "Could not remove rejected request %s attachments (%s).",
+                        request_id,
+                        type(cleanup_error).__name__,
+                    )
                 await asyncio.to_thread(
                     self._repository.mark_failed,
                     request_id,
                     type(error).__name__,
                 )
                 return SubmissionResult("rejected", str(error))
-            except (GoogleIntegrationError, SubmissionSyncError) as error:
+            except (
+                AttachmentStorageError,
+                GoogleIntegrationError,
+                SubmissionSyncError,
+            ) as error:
                 await asyncio.to_thread(
                     self._repository.schedule_retry,
                     request_id,
@@ -133,6 +149,17 @@ class RequestSubmissionService:
         return SubmissionResult("saved")
 
     async def sync_pending(self, bot: TelegramFileClient) -> None:
+        try:
+            removed = await asyncio.to_thread(
+                self._attachment_store.cleanup_expired
+            )
+            if removed:
+                logger.info("Removed %s expired attachment sets.", removed)
+        except AttachmentStorageError as error:
+            logger.error(
+                "Attachment cleanup failed (%s).",
+                type(error).__name__,
+            )
         requests = await asyncio.to_thread(self._repository.list_pending)
         for request in requests:
             async with self._sync_lock:
@@ -170,6 +197,17 @@ class RequestSubmissionService:
         try:
             await self._synchronize_locked(request.request_id, bot)
         except AttachmentValidationError as error:
+            try:
+                await asyncio.to_thread(
+                    self._attachment_store.discard_request,
+                    request.request_id,
+                )
+            except AttachmentStorageError as cleanup_error:
+                logger.error(
+                    "Could not remove rejected request %s attachments (%s).",
+                    request.request_id,
+                    type(cleanup_error).__name__,
+                )
             await asyncio.to_thread(
                 self._repository.mark_failed,
                 request.request_id,
@@ -180,7 +218,11 @@ class RequestSubmissionService:
                 request.request_id,
                 type(error).__name__,
             )
-        except (GoogleIntegrationError, SubmissionSyncError) as error:
+        except (
+            AttachmentStorageError,
+            GoogleIntegrationError,
+            SubmissionSyncError,
+        ) as error:
             await asyncio.to_thread(
                 self._repository.schedule_retry,
                 request.request_id,
@@ -215,9 +257,15 @@ class RequestSubmissionService:
                 "Список вложений заявки имеет неверный формат."
             )
 
-        downloaded: list[tuple[AttachmentMetadata, bytes]] = []
         for raw_attachment in raw_attachments:
             attachment = _attachment_metadata(raw_attachment)
+            existing_path = await asyncio.to_thread(
+                self._attachment_store.existing_path,
+                request_id,
+                attachment,
+            )
+            if existing_path is not None:
+                continue
             content = await self._download_attachment(bot, attachment)
             if len(content) > self._max_file_size:
                 raise AttachmentValidationError(
@@ -228,34 +276,23 @@ class RequestSubmissionService:
                     "Размер скачанного файла не совпал с размером при отправке."
                 )
             validate_file_content(attachment["file_name"], content)
-            downloaded.append((attachment, content))
-
-        attachment_links: list[str] = []
-        if downloaded:
-            folder_id = await asyncio.to_thread(
-                self._drive.ensure_request_folder,
+            await asyncio.to_thread(
+                self._attachment_store.save,
                 request_id,
+                attachment,
+                content,
             )
-            for attachment, content in downloaded:
-                link = await asyncio.to_thread(
-                    self._drive.upload_attachment,
-                    request_id,
-                    folder_id,
-                    attachment,
-                    content,
-                )
-                attachment_links.append(link)
 
         await asyncio.to_thread(
             self._sheets.append_request,
             request_id,
             payload,
-            attachment_links,
+            [],
         )
         await asyncio.to_thread(
             self._repository.mark_completed,
             request_id,
-            attachment_links,
+            [],
         )
 
     async def _notify_owner_locked(
@@ -280,6 +317,41 @@ class RequestSubmissionService:
                 bot.send_message(self._owner_telegram_id, notification),
                 timeout=15,
             )
+            raw_attachments = request.payload.get("attachments", [])
+            if not isinstance(raw_attachments, list):
+                raise AttachmentStorageError(
+                    "The stored attachment list is invalid."
+                )
+            attachment_links = request.payload.get("attachment_links", [])
+            if not isinstance(attachment_links, list):
+                raise AttachmentStorageError(
+                    "The stored attachment links are invalid."
+                )
+            local_attachments = [] if attachment_links else raw_attachments
+            for index, raw_attachment in enumerate(local_attachments, start=1):
+                attachment = _attachment_metadata(raw_attachment)
+                path = await asyncio.to_thread(
+                    self._attachment_store.path_for,
+                    request_id,
+                    attachment,
+                )
+                await asyncio.wait_for(
+                    bot.send_document(
+                        self._owner_telegram_id,
+                        FSInputFile(path, filename=attachment["file_name"]),
+                        caption=(
+                            f"Заявка {request_id}; файл "
+                            f"{index}/{len(local_attachments)}: "
+                            f"{attachment['file_name']}"
+                        ),
+                    ),
+                    timeout=60,
+                )
+            if local_attachments:
+                await asyncio.to_thread(
+                    self._attachment_store.mark_delivered,
+                    request_id,
+                )
         except Exception as error:
             await self._schedule_notification_retry(
                 request_id,

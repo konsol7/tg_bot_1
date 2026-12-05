@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 import pytest
+from aiogram.types import FSInputFile
 
 from tg_request_bot.integrations.errors import GoogleIntegrationError
 from tg_request_bot.services.attachments import AttachmentMetadata
@@ -12,29 +13,8 @@ from tg_request_bot.services.request_submission import (
     RequestSubmissionService,
     build_request_payload,
 )
+from tg_request_bot.storage.attachments import LocalAttachmentStore
 from tg_request_bot.storage.requests import RequestRepository
-
-
-class FakeDrive:
-    def __init__(self) -> None:
-        self.folder_calls = 0
-        self.uploaded: list[str] = []
-        self.uploaded_contents: list[bytes] = []
-
-    def ensure_request_folder(self, request_id: str) -> str:
-        self.folder_calls += 1
-        return f"folder-{request_id}"
-
-    def upload_attachment(
-        self,
-        request_id: str,
-        folder_id: str,
-        attachment: AttachmentMetadata,
-        content: bytes,
-    ) -> str:
-        self.uploaded.append(attachment["file_name"])
-        self.uploaded_contents.append(content)
-        return f"https://drive.google.com/{request_id}/{folder_id}"
 
 
 class FakeSheets:
@@ -67,7 +47,9 @@ class FakeBot:
         self.content = content
         self.requested_file_ids: list[str] = []
         self.notifications: list[tuple[int, str]] = []
+        self.documents: list[tuple[int, str, bytes]] = []
         self.fail_notifications = False
+        self.fail_documents = False
 
     async def get_file(
         self,
@@ -98,6 +80,18 @@ class FakeBot:
         if self.fail_notifications:
             raise RuntimeError("Simulated Telegram notification failure.")
         self.notifications.append((chat_id, text))
+        return object()
+
+    async def send_document(
+        self,
+        chat_id: int,
+        document: FSInputFile,
+        caption: str,
+    ) -> object:
+        if self.fail_documents:
+            raise RuntimeError("Simulated Telegram document failure.")
+        path = Path(document.path)
+        self.documents.append((chat_id, caption, path.read_bytes()))
         return object()
 
 
@@ -134,19 +128,29 @@ def _service(
     tmp_path: Path,
     *,
     fail_sheets: bool = False,
-) -> tuple[RequestSubmissionService, RequestRepository, FakeDrive, FakeSheets]:
+    max_storage_bytes: int = 1024**3,
+) -> tuple[
+    RequestSubmissionService,
+    RequestRepository,
+    LocalAttachmentStore,
+    FakeSheets,
+]:
     repository = RequestRepository(tmp_path / "requests.sqlite3")
     repository.initialize()
-    drive = FakeDrive()
+    attachment_store = LocalAttachmentStore(
+        tmp_path / "attachments",
+        max_storage_bytes=max_storage_bytes,
+        retention_days=30,
+    )
     sheets = FakeSheets(fail=fail_sheets)
     service = RequestSubmissionService(
         repository,
-        drive,
         sheets,
+        attachment_store,
         owner_telegram_id=123456,
         max_file_size_mb=20,
     )
-    return service, repository, drive, sheets
+    return service, repository, attachment_store, sheets
 
 
 @pytest.mark.asyncio
@@ -154,7 +158,7 @@ async def test_submission_downloads_and_checks_files_before_saving(
     tmp_path: Path,
 ) -> None:
     content = b"%PDF-1.7\n"
-    service, repository, drive, sheets = _service(tmp_path)
+    service, repository, attachment_store, sheets = _service(tmp_path)
     bot = FakeBot(content)
     payload = _payload(content)
 
@@ -167,16 +171,18 @@ async def test_submission_downloads_and_checks_files_before_saving(
     assert queued is not None
     assert queued.status == "completed"
     assert queued.payload == {}
-    assert drive.uploaded == ["brief.pdf"]
-    assert drive.uploaded_contents == [content]
+    attachment = payload["attachments"][0]
+    stored_path = attachment_store.path_for("request-1", attachment)
+    assert stored_path.read_bytes() == content
+    assert bot.documents == [
+        (123456, "Заявка request-1; файл 1/1: brief.pdf", content)
+    ]
     assert sheets.saved == ["request-1"]
     assert bot.requested_file_ids == ["telegram-id"]
     assert len(bot.notifications) == 1
     assert bot.notifications[0][0] == 123456
     assert "Новая заявка request-1" in bot.notifications[0][1]
-    assert sheets.attachment_links == [
-        ["https://drive.google.com/request-1/folder-request-1"]
-    ]
+    assert sheets.attachment_links == [[]]
 
 
 @pytest.mark.asyncio
@@ -219,7 +225,7 @@ async def test_invalid_file_content_is_rejected_without_drive_upload(
     tmp_path: Path,
 ) -> None:
     content = b"not a pdf"
-    service, repository, drive, sheets = _service(tmp_path)
+    service, repository, attachment_store, sheets = _service(tmp_path)
     result = await service.submit(
         "request-1",
         _payload(content),
@@ -231,8 +237,7 @@ async def test_invalid_file_content_is_rejected_without_drive_upload(
     assert queued is not None
     assert queued.status == "failed"
     assert queued.payload == {}
-    assert drive.folder_calls == 0
-    assert drive.uploaded == []
+    assert attachment_store._used_bytes() == 0
     assert sheets.saved == []
 
 
@@ -241,7 +246,7 @@ async def test_repeated_submission_of_rejected_request_stays_rejected(
     tmp_path: Path,
 ) -> None:
     content = b"not a pdf"
-    service, repository, drive, sheets = _service(tmp_path)
+    service, repository, attachment_store, sheets = _service(tmp_path)
     bot = FakeBot(content)
     payload = _payload(content)
 
@@ -254,8 +259,53 @@ async def test_repeated_submission_of_rejected_request_stays_rejected(
     assert queued is not None
     assert queued.status == "failed"
     assert queued.payload == {}
-    assert drive.folder_calls == 0
+    assert attachment_store._used_bytes() == 0
     assert sheets.saved == []
+
+
+@pytest.mark.asyncio
+async def test_storage_limit_queues_request_then_retries_after_space_is_freed(
+    tmp_path: Path,
+) -> None:
+    content = b"%PDF-1.7\n"
+    service, repository, attachment_store, sheets = _service(
+        tmp_path,
+        max_storage_bytes=10,
+    )
+    existing_attachment: AttachmentMetadata = {
+        "file_id": "old-file",
+        "file_unique_id": "old-unique",
+        "file_name": "old.txt",
+        "file_size": 6,
+        "mime_type": "text/plain",
+        "kind": "document",
+    }
+    attachment_store.save("old-request", existing_attachment, b"123456")
+    bot = FakeBot(content)
+
+    result = await service.submit("request-1", _payload(content), bot)
+
+    pending = repository.get("request-1")
+    assert result.status == "queued"
+    assert pending is not None
+    assert pending.status == "pending"
+    assert pending.attempts == 1
+    assert sheets.saved == []
+
+    attachment_store.discard_request("old-request")
+    with sqlite3.connect(tmp_path / "requests.sqlite3") as connection:
+        connection.execute(
+            "UPDATE requests SET next_attempt_at = ? WHERE request_id = ?",
+            ("2000-01-01T00:00:00+00:00", "request-1"),
+        )
+
+    await service.sync_pending(bot)
+
+    completed = repository.get("request-1")
+    assert completed is not None
+    assert completed.status == "completed"
+    assert sheets.saved == ["request-1"]
+    assert len(bot.documents) == 1
 
 
 @pytest.mark.asyncio
@@ -290,4 +340,47 @@ async def test_notification_failure_retries_without_adding_a_second_sheet_row(
     assert notified.owner_notified_at is not None
     assert notified.payload == {}
     assert len(bot.notifications) == 1
+    assert sheets.saved == ["request-1"]
+
+
+@pytest.mark.asyncio
+async def test_document_delivery_failure_retries_and_marks_retention_after_success(
+    tmp_path: Path,
+) -> None:
+    content = b"%PDF-1.7\n"
+    service, repository, attachment_store, sheets = _service(tmp_path)
+    bot = FakeBot(content)
+    bot.fail_documents = True
+
+    result = await service.submit("request-1", _payload(content), bot)
+
+    pending = repository.get("request-1")
+    assert result.status == "saved"
+    assert pending is not None
+    assert pending.owner_notified_at is None
+    assert pending.notification_attempts == 1
+    stored_path = attachment_store.path_for(
+        "request-1",
+        _payload(content)["attachments"][0],
+    )
+    assert stored_path.exists()
+    assert not (stored_path.parent / ".delivered").exists()
+    assert sheets.saved == ["request-1"]
+
+    bot.fail_documents = False
+    with sqlite3.connect(tmp_path / "requests.sqlite3") as connection:
+        connection.execute(
+            "UPDATE requests SET next_notification_at = ? WHERE request_id = ?",
+            ("2000-01-01T00:00:00+00:00", "request-1"),
+        )
+
+    await service.sync_owner_notifications(bot)
+
+    notified = repository.get("request-1")
+    assert notified is not None
+    assert notified.owner_notified_at is not None
+    assert (stored_path.parent / ".delivered").is_file()
+    assert bot.documents == [
+        (123456, "Заявка request-1; файл 1/1: brief.pdf", content)
+    ]
     assert sheets.saved == ["request-1"]
