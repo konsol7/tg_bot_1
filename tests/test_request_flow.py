@@ -1,13 +1,18 @@
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 
+from tg_request_bot.config import Settings
+from tg_request_bot.bot.dispatcher import create_dispatcher
 from tg_request_bot.bot.handlers.request import (
     cancel_request,
+    handle_attachment,
+    handle_attachment_action,
     handle_budget,
     handle_contact_method,
     handle_deadline,
@@ -28,6 +33,11 @@ from tg_request_bot.services.request_flow import (
     validate_name,
     validate_task_description,
 )
+from tg_request_bot.services.attachments import (
+    AttachmentValidationError,
+    append_attachment,
+    validate_attachment,
+)
 
 
 @pytest.fixture
@@ -39,6 +49,21 @@ async def state():
     )
     yield context
     await storage.close()
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings(
+        bot_token="123456:example-token",
+        owner_telegram_id=123456,
+        google_sheet_id="sheet-id",
+        google_drive_folder_id="folder-id",
+        google_service_account_file=Path("credentials/service-account.json"),
+        database_path=Path("data/requests.sqlite3"),
+        max_files=5,
+        max_file_size_mb=20,
+        log_level="INFO",
+    )
 
 
 def message(
@@ -56,11 +81,13 @@ def message(
             username=username,
             first_name="Client",
         ),
+        photo=None,
+        document=None,
         answer=AsyncMock(),
     )
 
 
-async def fill_to_review(state: FSMContext, *, username: str | None = "client"):
+async def fill_to_contact(state: FSMContext, *, username: str | None = "client"):
     await start_request(message("/start", username=username), state)
     await handle_name(message("Анна", username=username), state)
     await handle_task_description(
@@ -72,9 +99,13 @@ async def fill_to_review(state: FSMContext, *, username: str | None = "client"):
 
 @pytest.mark.asyncio
 async def test_happy_path_collects_request_and_shows_review(state: FSMContext) -> None:
-    await fill_to_review(state)
+    await fill_to_contact(state)
     contact_message = message("Telegram")
     await handle_contact_method(contact_message, state)
+    assert await state.get_state() == RequestStates.attachments.state
+
+    review_message = message("Пропустить вложения")
+    await handle_attachment_action(review_message, state)
 
     data = await state.get_data()
     assert await state.get_state() == RequestStates.review.state
@@ -82,7 +113,8 @@ async def test_happy_path_collects_request_and_shows_review(state: FSMContext) -
     assert data["budget"] == "10 000–50 000 рублей"
     assert data["telegram_id"] == 10
     assert data["telegram_username"] == "client"
-    assert "Проверьте заявку" in contact_message.answer.await_args.args[0]
+    assert "Прикрепите фотографии" in contact_message.answer.await_args.args[0]
+    assert "Проверьте заявку" in review_message.answer.await_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -98,7 +130,7 @@ async def test_invalid_name_does_not_advance_the_dialog(state: FSMContext) -> No
 
 @pytest.mark.asyncio
 async def test_email_choice_validates_email_before_review(state: FSMContext) -> None:
-    await fill_to_review(state)
+    await fill_to_contact(state)
     await handle_contact_method(message("Email"), state)
     invalid = message("not-an-email")
 
@@ -109,6 +141,8 @@ async def test_email_choice_validates_email_before_review(state: FSMContext) -> 
 
     valid = message("client@example.com")
     await handle_email(valid, state)
+    assert await state.get_state() == RequestStates.attachments.state
+    await handle_attachment_action(message("Пропустить вложения"), state)
     data = await state.get_data()
     assert await state.get_state() == RequestStates.review.state
     assert data["email"] == "client@example.com"
@@ -118,7 +152,7 @@ async def test_email_choice_validates_email_before_review(state: FSMContext) -> 
 async def test_missing_telegram_username_offers_contact_and_checks_owner(
     state: FSMContext,
 ) -> None:
-    await fill_to_review(state, username=None)
+    await fill_to_contact(state, username=None)
     await handle_contact_method(message("Telegram", username=None), state)
     assert await state.get_state() == RequestStates.telegram_fallback.state
 
@@ -131,6 +165,8 @@ async def test_missing_telegram_username_offers_contact_and_checks_owner(
     own_contact = SimpleNamespace(phone_number="+1 202 555 0100", user_id=10)
     accepted = message(contact=own_contact, username=None)
     await handle_telegram_fallback(accepted, state)
+    assert await state.get_state() == RequestStates.attachments.state
+    await handle_attachment_action(message("Пропустить вложения"), state)
     data = await state.get_data()
     assert await state.get_state() == RequestStates.review.state
     assert data["contact_method"] == "telegram"
@@ -139,8 +175,9 @@ async def test_missing_telegram_username_offers_contact_and_checks_owner(
 
 @pytest.mark.asyncio
 async def test_editing_budget_returns_to_review(state: FSMContext) -> None:
-    await fill_to_review(state)
+    await fill_to_contact(state)
     await handle_contact_method(message("Telegram"), state)
+    await handle_attachment_action(message("Пропустить вложения"), state)
     await handle_review(message("Изменить данные"), state)
     await handle_edit_field(message("Бюджет"), state)
 
@@ -156,8 +193,9 @@ async def test_editing_budget_returns_to_review(state: FSMContext) -> None:
 async def test_editing_contact_without_username_keeps_telegram_and_contact(
     state: FSMContext,
 ) -> None:
-    await fill_to_review(state)
+    await fill_to_contact(state)
     await handle_contact_method(message("Telegram"), state)
+    await handle_attachment_action(message("Пропустить вложения"), state)
     await handle_review(message("Изменить данные"), state)
     await handle_edit_field(message("Способ связи"), state)
     await handle_contact_method(message("Telegram", username=None), state)
@@ -179,7 +217,7 @@ async def test_editing_contact_without_username_keeps_telegram_and_contact(
 async def test_phone_contact_requires_the_clients_own_contact(
     state: FSMContext,
 ) -> None:
-    await fill_to_review(state)
+    await fill_to_contact(state)
     await handle_contact_method(message("Телефон"), state)
     invalid_contact = message(
         contact=SimpleNamespace(phone_number="+12025550100", user_id=99)
@@ -194,6 +232,8 @@ async def test_phone_contact_requires_the_clients_own_contact(
         contact=SimpleNamespace(phone_number="+12025550100", user_id=10)
     )
     await handle_phone(valid_contact, state)
+    assert await state.get_state() == RequestStates.attachments.state
+    await handle_attachment_action(message("Пропустить вложения"), state)
     data = await state.get_data()
     assert await state.get_state() == RequestStates.review.state
     assert data["phone"] == "+12025550100"
@@ -203,7 +243,7 @@ async def test_phone_contact_requires_the_clients_own_contact(
 async def test_typed_contact_share_option_gets_clear_instructions(
     state: FSMContext,
 ) -> None:
-    await fill_to_review(state, username=None)
+    await fill_to_contact(state, username=None)
     await handle_contact_method(message("Telegram", username=None), state)
     response = message("Поделиться телефоном", username=None)
 
@@ -213,10 +253,183 @@ async def test_typed_contact_share_option_gets_clear_instructions(
     assert "нажмите кнопку" in response.answer.await_args.args[0].lower()
 
 
+def document_message(
+    *,
+    file_id: str = "file-id",
+    unique_id: str = "unique-id",
+    file_name: str = "brief.pdf",
+    file_size: int | None = 1024,
+    mime_type: str | None = "application/pdf",
+):
+    incoming = message()
+    incoming.document = SimpleNamespace(
+        file_id=file_id,
+        file_unique_id=unique_id,
+        file_name=file_name,
+        file_size=file_size,
+        mime_type=mime_type,
+    )
+    return incoming
+
+
+@pytest.mark.asyncio
+async def test_attachment_step_accepts_file_and_enforces_configured_count(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    await fill_to_contact(state)
+    await handle_contact_method(message("Telegram"), state)
+    limited_settings = Settings(
+        bot_token=settings.bot_token,
+        owner_telegram_id=settings.owner_telegram_id,
+        google_sheet_id=settings.google_sheet_id,
+        google_drive_folder_id=settings.google_drive_folder_id,
+        google_service_account_file=settings.google_service_account_file,
+        database_path=settings.database_path,
+        max_files=1,
+        max_file_size_mb=settings.max_file_size_mb,
+        log_level=settings.log_level,
+    )
+
+    await handle_attachment(
+        document_message(file_name="../../client brief.pdf"),
+        state,
+        limited_settings,
+    )
+    data = await state.get_data()
+    assert len(data["attachments"]) == 1
+    assert data["attachments"][0]["file_name"] == "client brief.pdf"
+
+    second = document_message(file_id="other-file", unique_id="other-unique")
+    await handle_attachment(second, state, limited_settings)
+    assert "Достигнут лимит: 1 файл." in second.answer.await_args.args[0]
+    assert len((await state.get_data())["attachments"]) == 1
+    review = message("Готово")
+    await handle_attachment_action(review, state)
+    assert "client brief.pdf" in review.answer.await_args.args[0]
+
+
+def test_dispatcher_injects_settings_and_serializes_user_updates(
+    settings: Settings,
+) -> None:
+    dispatcher = create_dispatcher(settings)
+
+    assert dispatcher["settings"] is settings
+    assert isinstance(dispatcher.fsm.events_isolation, SimpleEventIsolation)
+    assert len(dispatcher.sub_routers) == 1
+    assert dispatcher.sub_routers[0].message.handlers
+
+
+def test_duplicate_attachments_are_rejected() -> None:
+    existing = validate_attachment(document_message())
+    duplicate = validate_attachment(document_message(file_id="new-file"))
+
+    with pytest.raises(AttachmentValidationError, match="уже прикреплён"):
+        append_attachment([existing], duplicate)
+
+
+@pytest.mark.asyncio
+async def test_attachment_can_be_removed_before_review(state: FSMContext) -> None:
+    await fill_to_contact(state)
+    await handle_contact_method(message("Telegram"), state)
+    settings = Settings(
+        bot_token="123456:example-token",
+        owner_telegram_id=123456,
+        google_sheet_id="sheet-id",
+        google_drive_folder_id="folder-id",
+        google_service_account_file=Path("credentials/service-account.json"),
+        database_path=Path("data/requests.sqlite3"),
+        max_files=5,
+        max_file_size_mb=20,
+        log_level="INFO",
+    )
+    await handle_attachment(document_message(), state, settings)
+
+    await handle_attachment_action(message("Удалить последний файл"), state)
+    review = message("Готово")
+    await handle_attachment_action(review, state)
+
+    assert await state.get_state() == RequestStates.review.state
+    assert (await state.get_data())["attachments"] == []
+    assert "Вложения:\nнет" in review.answer.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_attachments_can_be_edited_from_the_review(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    await fill_to_contact(state)
+    await handle_contact_method(message("Telegram"), state)
+    await handle_attachment(document_message(), state, settings)
+    await handle_attachment_action(message("Готово"), state)
+    await handle_review(message("Изменить данные"), state)
+    await handle_edit_field(message("Вложения"), state)
+
+    await handle_attachment_action(message("Удалить последний файл"), state)
+    review = message("Готово")
+    await handle_attachment_action(review, state)
+
+    data = await state.get_data()
+    assert await state.get_state() == RequestStates.review.state
+    assert data["attachments"] == []
+    assert data["editing"] is False
+    assert "Вложения:\nнет" in review.answer.await_args.args[0]
+
+
+@pytest.mark.parametrize(
+    ("file_name", "file_size", "mime_type", "expected_error"),
+    [
+        ("payload.exe", 1024, "application/octet-stream", "не поддерживается"),
+        ("photo.pdf", 1024, "image/jpeg", "не соответствует"),
+        ("large.pdf", 21 * 1024 * 1024, "application/pdf", "превышает лимит"),
+        ("unknown.pdf", None, "application/pdf", "определить размер"),
+    ],
+)
+def test_attachment_validation_rejects_unsupported_or_unverifiable_files(
+    file_name: str,
+    file_size: int | None,
+    mime_type: str,
+    expected_error: str,
+) -> None:
+    with pytest.raises(AttachmentValidationError, match=expected_error):
+        validate_attachment(
+            document_message(
+                file_name=file_name,
+                file_size=file_size,
+                mime_type=mime_type,
+            )
+        )
+
+
+def test_photo_uses_largest_telegram_size() -> None:
+    incoming = message()
+    incoming.photo = [
+        SimpleNamespace(
+            file_id="small-file",
+            file_unique_id="small-unique",
+            file_size=512,
+        ),
+        SimpleNamespace(
+            file_id="large-file",
+            file_unique_id="large-unique",
+            file_size=2048,
+        ),
+    ]
+
+    attachment = validate_attachment(incoming)
+
+    assert attachment["file_id"] == "large-file"
+    assert attachment["file_size"] == 2048
+    assert attachment["mime_type"] == "image/jpeg"
+    assert attachment["kind"] == "photo"
+
+
 @pytest.mark.asyncio
 async def test_confirm_does_not_claim_request_was_saved(state: FSMContext) -> None:
-    await fill_to_review(state)
+    await fill_to_contact(state)
     await handle_contact_method(message("Telegram"), state)
+    await handle_attachment_action(message("Пропустить вложения"), state)
     response = message("Отправить заявку")
 
     await handle_review(response, state)
@@ -228,7 +441,7 @@ async def test_confirm_does_not_claim_request_was_saved(state: FSMContext) -> No
 
 @pytest.mark.asyncio
 async def test_cancel_clears_the_request(state: FSMContext) -> None:
-    await fill_to_review(state)
+    await fill_to_contact(state)
     response = message("/cancel")
 
     await cancel_request(response, state)

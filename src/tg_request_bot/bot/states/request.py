@@ -10,5 +10,6 @@ class RequestStates(StatesGroup):
     telegram_fallback = State()
     phone = State()
     email = State()
+    attachments = State()
     edit_field = State()
     review = State()

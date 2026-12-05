@@ -1,14 +1,16 @@
-from aiogram import Router
+from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State
 from aiogram.types import Message, ReplyKeyboardRemove
 
 from tg_request_bot.bot.keyboards.request import (
+    ATTACHMENT_OPTIONS,
     CONTACT_OPTIONS,
     REVIEW_OPTIONS,
     TELEGRAM_FALLBACK_OPTIONS,
     budget_keyboard,
+    attachment_keyboard,
     contact_keyboard,
     deadline_keyboard,
     edit_keyboard,
@@ -17,6 +19,12 @@ from tg_request_bot.bot.keyboards.request import (
     telegram_fallback_keyboard,
 )
 from tg_request_bot.bot.states.request import RequestStates
+from tg_request_bot.config import Settings
+from tg_request_bot.services.attachments import (
+    AttachmentValidationError,
+    append_attachment,
+    validate_attachment,
+)
 from tg_request_bot.services.request_flow import (
     format_request_summary,
     normalize_phone,
@@ -35,6 +43,7 @@ _EDIT_TARGETS = {
     "Бюджет": RequestStates.budget,
     "Желаемый срок": RequestStates.deadline,
     "Способ связи": RequestStates.contact_method,
+    "Вложения": RequestStates.attachments,
 }
 
 
@@ -46,6 +55,23 @@ async def _show_review(message: Message, state: FSMContext) -> None:
     await message.answer(
         format_request_summary(data),
         reply_markup=review_keyboard(),
+    )
+
+
+async def _continue_to_attachments_or_review(
+    message: Message, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    if data.get("editing"):
+        await _show_review(message, state)
+        return
+    await state.set_state(RequestStates.attachments)
+    await message.answer(
+        "Прикрепите фотографии или документы либо пропустите этот шаг. "
+        "Файлы будут загружены только после подтверждения заявки.",
+        reply_markup=attachment_keyboard(
+            has_attachments=bool(data.get("attachments"))
+        ),
     )
 
 
@@ -72,7 +98,8 @@ async def start_request(message: Message, state: FSMContext) -> None:
     await state.set_state(RequestStates.name)
     await message.answer(
         "Здравствуйте! Я помогу оформить вашу заявку.\n"
-        "Ваши ответы и контактные данные будут использованы для её "
+        "Ваши ответы, контактные данные и отправленные файлы будут "
+        "использованы для её "
         "обработки и связи с вами. Вы можете остановить заполнение "
         "командой /cancel.\n\n"
         "Как вас зовут?",
@@ -206,7 +233,7 @@ async def handle_contact_method(message: Message, state: FSMContext) -> None:
         email=None,
     )
     if user and user.username:
-        await _show_review(message, state)
+        await _continue_to_attachments_or_review(message, state)
         return
 
     await state.set_state(RequestStates.telegram_fallback)
@@ -236,7 +263,7 @@ async def handle_telegram_fallback(message: Message, state: FSMContext) -> None:
             )
             return
         await state.update_data(phone=phone)
-        await _show_review(message, state)
+        await _continue_to_attachments_or_review(message, state)
         return
 
     value = message.text or ""
@@ -297,7 +324,7 @@ async def handle_phone(message: Message, state: FSMContext) -> None:
         return
 
     await state.update_data(phone=phone)
-    await _show_review(message, state)
+    await _continue_to_attachments_or_review(message, state)
 
 
 @router.message(RequestStates.email)
@@ -309,7 +336,7 @@ async def handle_email(message: Message, state: FSMContext) -> None:
         return
 
     await state.update_data(email=value.strip())
-    await _show_review(message, state)
+    await _continue_to_attachments_or_review(message, state)
 
 
 @router.message(RequestStates.edit_field)
@@ -340,6 +367,17 @@ async def handle_edit_field(message: Message, state: FSMContext) -> None:
         return
 
     await state.set_state(target)
+    if target == RequestStates.attachments:
+        data = await state.get_data()
+        await message.answer(
+            "Пришлите дополнительные фотографии или документы, удалите "
+            "последний файл либо нажмите «Готово».",
+            reply_markup=attachment_keyboard(
+                has_attachments=bool(data.get("attachments"))
+            ),
+        )
+        return
+
     prompts = {
         RequestStates.name: "Введите новое имя.",
         RequestStates.task_description: "Введите новое описание задачи.",
@@ -353,6 +391,74 @@ async def handle_edit_field(message: Message, state: FSMContext) -> None:
     await message.answer(
         prompts[target],
         reply_markup=keyboards.get(target),
+    )
+
+
+@router.message(RequestStates.attachments, F.photo | F.document)
+async def handle_attachment(
+    message: Message,
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    try:
+        attachment = validate_attachment(
+            message,
+            max_file_size_mb=settings.max_file_size_mb,
+        )
+        data = await state.get_data()
+        attachments = data.get("attachments", [])
+        if not isinstance(attachments, list):
+            raise RuntimeError("Attachment state contains invalid data.")
+        updated_attachments = append_attachment(
+            attachments,
+            attachment,
+            max_files=settings.max_files,
+        )
+    except AttachmentValidationError as error:
+        await message.answer(
+            str(error),
+            reply_markup=attachment_keyboard(
+                has_attachments=bool((await state.get_data()).get("attachments"))
+            ),
+        )
+        return
+
+    await state.update_data(attachments=updated_attachments)
+    await message.answer(
+        f"Файл принят ({len(updated_attachments)}/{settings.max_files}). "
+        "Можно отправить ещё один файл или нажать «Готово».",
+        reply_markup=attachment_keyboard(has_attachments=True),
+    )
+
+
+@router.message(RequestStates.attachments)
+async def handle_attachment_action(message: Message, state: FSMContext) -> None:
+    value = message.text or ""
+    data = await state.get_data()
+    attachments = data.get("attachments", [])
+
+    if value == ATTACHMENT_OPTIONS[0]:
+        if not attachments:
+            await message.answer(
+                "Пока нет файлов, которые можно удалить.",
+                reply_markup=attachment_keyboard(has_attachments=False),
+            )
+            return
+        await state.update_data(attachments=attachments[:-1])
+        remaining = attachments[:-1]
+        await message.answer(
+            "Последний прикреплённый файл удалён.",
+            reply_markup=attachment_keyboard(has_attachments=bool(remaining)),
+        )
+        return
+    if value in ATTACHMENT_OPTIONS[1:]:
+        await _show_review(message, state)
+        return
+
+    await message.answer(
+        "Отправьте фотографию или документ, либо нажмите «Готово» "
+        "или «Пропустить вложения».",
+        reply_markup=attachment_keyboard(has_attachments=bool(attachments)),
     )
 
 

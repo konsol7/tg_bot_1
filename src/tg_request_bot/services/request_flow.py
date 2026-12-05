@@ -85,13 +85,27 @@ def format_request_summary(data: Mapping[str, object]) -> str:
         contact_lines.append(f"Дополнительный телефон: {data['phone']}")
 
     contact = "\n".join(contact_lines) or str(contact_method)
+    attachment_items = data.get("attachments", [])
+    attachment_names = (
+        [
+            str(item.get("file_name", "Файл"))
+            for item in attachment_items
+            if isinstance(item, Mapping)
+        ]
+        if isinstance(attachment_items, list)
+        else []
+    )
+    attachments = (
+        "\n".join(f"- {name}" for name in attachment_names)
+        if attachment_names
+        else "нет"
+    )
     return (
         "Проверьте заявку:\n\n"
         f"Имя: {data.get('name', 'не указано')}\n"
         f"Задача: {data.get('task_description', 'не указана')}\n"
         f"Бюджет: {data.get('budget', 'не указан')}\n"
         f"Желаемый срок: {data.get('deadline', 'не указан')}\n"
-        f"Связь:\n{contact}\n\n"
-        "Вложения пока не добавлены — прикрепление будет доступно "
-        "на следующем этапе разработки."
+        f"Связь:\n{contact}\n"
+        f"Вложения:\n{attachments}"
     )
