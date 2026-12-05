@@ -1,0 +1,26 @@
+[Unit]
+Description=Telegram request collection bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=tg-request-bot
+Group=tg-request-bot
+WorkingDirectory=/opt/tg-request-bot
+EnvironmentFile=/etc/tg-request-bot/tg-request-bot.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/tg-request-bot/.venv/bin/tg-request-bot
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0077
+StateDirectory=tg-request-bot
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
