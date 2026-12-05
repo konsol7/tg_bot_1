@@ -1,4 +1,6 @@
+import asyncio
 import sqlite3
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -7,6 +9,27 @@ from tg_request_bot.storage.requests import (
     IdempotencyConflict,
     RequestRepository,
 )
+
+
+@pytest.mark.asyncio
+async def test_repository_closes_connections_before_temporary_directory_cleanup(
+    tmp_path: Path,
+) -> None:
+    with tempfile.TemporaryDirectory(dir=tmp_path) as temp_dir:
+        repository = RequestRepository(Path(temp_dir) / "requests.sqlite3")
+        repository.initialize()
+        await asyncio.to_thread(
+            repository.enqueue,
+            "request-1",
+            {"name": "Клиент"},
+        )
+
+        queued = await asyncio.to_thread(repository.get, "request-1")
+
+        assert queued is not None
+        assert queued.status == "pending"
+
+    assert not Path(temp_dir).exists()
 
 
 def test_request_queue_is_idempotent_and_rejects_reused_ids(
