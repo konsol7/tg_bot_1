@@ -6,10 +6,13 @@ from aiogram import Bot
 
 from tg_request_bot.bot.dispatcher import create_dispatcher
 from tg_request_bot.config import Settings
-from tg_request_bot.integrations.google_auth import build_google_sheets_service
+from tg_request_bot.integrations.google_auth import (
+    build_google_drive_service,
+    build_google_sheets_service,
+)
+from tg_request_bot.integrations.google_drive import GoogleDriveClient
 from tg_request_bot.integrations.google_sheets import GoogleSheetsClient
 from tg_request_bot.services.request_submission import RequestSubmissionService
-from tg_request_bot.storage.attachments import LocalAttachmentStore
 from tg_request_bot.storage.requests import RequestRepository
 
 
@@ -23,18 +26,15 @@ async def _run() -> None:
         level=settings.log_level,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    drive_service = build_google_drive_service(settings)
     sheets_service = build_google_sheets_service(settings)
     repository = RequestRepository(settings.database_path)
     await asyncio.to_thread(repository.initialize)
 
     submission_service = RequestSubmissionService(
         repository,
+        GoogleDriveClient(drive_service),
         GoogleSheetsClient(sheets_service, settings.google_sheet_id),
-        LocalAttachmentStore(
-            settings.attachment_storage_path,
-            max_storage_bytes=settings.max_attachment_storage_gb * 1024**3,
-            retention_days=settings.attachment_retention_days,
-        ),
         owner_telegram_id=settings.owner_telegram_id,
         max_file_size_mb=settings.max_file_size_mb,
     )

@@ -1,5 +1,11 @@
 from collections.abc import Mapping
 
+from tg_request_bot.services.request_status import (
+    RequestStatus,
+    STATUS_EMOJIS,
+    STATUS_LABELS,
+)
+
 TELEGRAM_MESSAGE_LIMIT = 4096
 _DESCRIPTION_LIMIT = 1800
 
@@ -52,10 +58,7 @@ def format_owner_notification(payload: Mapping[str, object]) -> str:
     if raw_links:
         attachments = "\n".join(f"- {link}" for link in raw_links)
     elif names:
-        attachments = (
-            "Будут отправлены отдельными сообщениями в Telegram:\n"
-            + "\n".join(f"- {name}" for name in names)
-        )
+        attachments = "Ссылки на вложения не сформированы."
     else:
         attachments = "нет"
     text = _compose(
@@ -65,6 +68,8 @@ def format_owner_notification(payload: Mapping[str, object]) -> str:
         payload,
         contact,
         attachments,
+        f"{STATUS_EMOJIS[RequestStatus.REGISTERED]} "
+        f"{STATUS_LABELS[RequestStatus.REGISTERED]}",
     )
     if _telegram_length(text) > TELEGRAM_MESSAGE_LIMIT:
         text = _compose(
@@ -74,6 +79,8 @@ def format_owner_notification(payload: Mapping[str, object]) -> str:
             payload,
             contact,
             "Ссылки на вложения находятся в Google Sheets.",
+            f"{STATUS_EMOJIS[RequestStatus.REGISTERED]} "
+            f"{STATUS_LABELS[RequestStatus.REGISTERED]}",
         )
     if _telegram_length(text) > TELEGRAM_MESSAGE_LIMIT:
         return (
@@ -94,9 +101,11 @@ def _compose(
     payload: Mapping[str, object],
     contact: str,
     attachments: str,
+    status: str,
 ) -> str:
     return (
         f"Новая заявка {request_id}\n\n"
+        f"Статус: {status}\n"
         f"Имя: {name}\n"
         f"Задача: {description}\n"
         f"Бюджет: {_text(payload.get('budget'), 'не указан')}\n"

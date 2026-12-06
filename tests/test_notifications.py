@@ -2,6 +2,10 @@ from tg_request_bot.services.notifications import (
     TELEGRAM_MESSAGE_LIMIT,
     format_owner_notification,
 )
+from tg_request_bot.services.request_status import (
+    RequestStatus,
+    format_client_status_notification,
+)
 
 
 def test_owner_notification_includes_contact_and_file_link() -> None:
@@ -19,8 +23,20 @@ def test_owner_notification_includes_contact_and_file_link() -> None:
     )
 
     assert "Новая заявка request-1" in notification
+    assert "Статус: ⚪ Зарегистрирована" in notification
     assert "Email: client@example.com" in notification
     assert "https://drive.google.com/file" in notification
+
+
+def test_client_status_notification_uses_status_label_and_emoji() -> None:
+    notification = format_client_status_notification(
+        "request-1",
+        RequestStatus.COMPLETED,
+    )
+
+    assert notification == (
+        "🟢 Статус вашей заявки request-1: «Выполнена»."
+    )
 
 
 def test_owner_notification_stays_within_telegram_message_limit() -> None:

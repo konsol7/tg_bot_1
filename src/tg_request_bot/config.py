@@ -20,9 +20,12 @@ class Settings:
     max_files: int
     max_file_size_mb: int
     log_level: str
-    attachment_storage_path: Path = Path("data/attachments")
-    max_attachment_storage_gb: int = 10
-    attachment_retention_days: int = 30
+    google_drive_oauth_client_file: Path = Path(
+        "credentials/google-drive-oauth-client.json"
+    )
+    google_drive_oauth_token_file: Path = Path(
+        "credentials/google-drive-oauth-token.json"
+    )
 
     @classmethod
     def from_mapping(cls, values: Mapping[str, str]) -> "Settings":
@@ -43,15 +46,6 @@ class Settings:
                 "LOG_LEVEL must be DEBUG, INFO, WARNING, ERROR, or CRITICAL."
             )
 
-        attachment_storage_path = values.get(
-            "ATTACHMENT_STORAGE_PATH",
-            "data/attachments",
-        ).strip()
-        if not attachment_storage_path:
-            raise ConfigurationError(
-                "ATTACHMENT_STORAGE_PATH must not be empty."
-            )
-
         return cls(
             bot_token=values["BOT_TOKEN"].strip(),
             owner_telegram_id=_positive_int(
@@ -69,15 +63,18 @@ class Settings:
                 values.get("MAX_FILE_SIZE_MB", "20"), "MAX_FILE_SIZE_MB"
             ),
             log_level=log_level,
-            attachment_storage_path=Path(attachment_storage_path).expanduser(),
-            max_attachment_storage_gb=_positive_int(
-                values.get("MAX_ATTACHMENT_STORAGE_GB", "10"),
-                "MAX_ATTACHMENT_STORAGE_GB",
-            ),
-            attachment_retention_days=_positive_int(
-                values.get("ATTACHMENT_RETENTION_DAYS", "30"),
-                "ATTACHMENT_RETENTION_DAYS",
-            ),
+            google_drive_oauth_client_file=Path(
+                values.get(
+                    "GOOGLE_DRIVE_OAUTH_CLIENT_FILE",
+                    "credentials/google-drive-oauth-client.json",
+                ).strip()
+            ).expanduser(),
+            google_drive_oauth_token_file=Path(
+                values.get(
+                    "GOOGLE_DRIVE_OAUTH_TOKEN_FILE",
+                    "credentials/google-drive-oauth-token.json",
+                ).strip()
+            ).expanduser(),
         )
 
     @classmethod

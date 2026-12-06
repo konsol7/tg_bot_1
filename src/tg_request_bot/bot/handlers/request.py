@@ -6,8 +6,9 @@ from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State
-from aiogram.types import Message, ReplyKeyboardRemove
+from aiogram.types import CallbackQuery, Message, ReplyKeyboardRemove
 
+from tg_request_bot.integrations.errors import GoogleIntegrationError
 from tg_request_bot.bot.keyboards.request import (
     ATTACHMENT_OPTIONS,
     CONTACT_OPTIONS,
@@ -42,6 +43,11 @@ from tg_request_bot.services.request_submission import (
     RequestSubmissionService,
     build_request_payload,
     new_submission_timestamp,
+)
+from tg_request_bot.services.request_status import (
+    STATUS_LABELS,
+    RequestStatus,
+    parse_request_status,
 )
 from tg_request_bot.storage.requests import RequestStoreError
 
@@ -567,6 +573,68 @@ async def handle_review(
         await message.answer(
             "Проверьте заявку и выберите действие кнопкой ниже.",
             reply_markup=review_keyboard(),
+        )
+
+
+@router.callback_query(F.data.startswith("s:"))
+async def handle_request_status_callback(
+    callback: CallbackQuery,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    if callback.from_user.id != settings.owner_telegram_id:
+        await callback.answer(
+            "Менять статус может только владелец бота.",
+            show_alert=True,
+        )
+        return
+    if submission_service is None:
+        await callback.answer(
+            "Обновление статуса не настроено.",
+            show_alert=True,
+        )
+        return
+
+    parts = (callback.data or "").split(":", maxsplit=2)
+    if len(parts) != 3 or not parts[1]:
+        await callback.answer("Некорректная команда статуса.", show_alert=True)
+        return
+    status = parse_request_status(parts[2])
+    if status is None:
+        await callback.answer("Неизвестный статус заявки.", show_alert=True)
+        return
+
+    try:
+        result = await submission_service.update_request_status(
+            parts[1],
+            status,
+            callback.bot,
+        )
+    except GoogleIntegrationError as error:
+        logger.warning(
+            "Could not update request status (%s).",
+            type(error).__name__,
+        )
+        await callback.answer(
+            "Не удалось обновить статус в Google Sheets.",
+            show_alert=True,
+        )
+        return
+
+    status_label = STATUS_LABELS[status]
+    if not result.changed:
+        await callback.answer(
+            f"Статус уже «{status_label}». Клиенту повторно не отправляли."
+        )
+    elif result.client_notified:
+        await callback.answer(
+            f"Статус «{status_label}» сохранён, клиент уведомлён."
+        )
+    else:
+        await callback.answer(
+            f"Статус «{status_label}» сохранён, но уведомление клиенту "
+            "не отправлено.",
+            show_alert=True,
         )
 
 
