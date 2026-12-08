@@ -135,7 +135,10 @@ uv run tg-request-bot-authorize-drive
 uv run tg-request-bot
 ```
 
-Остановить локальный процесс можно сочетанием `Ctrl+C`.
+Это штатная команда запуска: она вызывает точку входа
+`src/tg_request_bot/main.py` через консольный скрипт из `pyproject.toml`.
+Не запускайте файл `main.py` напрямую. Остановить локальный процесс можно
+сочетанием `Ctrl+C`.
 
 ## Проверки
 
@@ -158,7 +161,46 @@ uv run python -m compileall -q src tests
 
 ## VPS и дополнительные документы
 
-Бот на VPS не установлен и не запускался. Владелец планирует выполнить развёртывание самостоятельно. Перед запуском OAuth-токен следует безопасно перенести на сервер и ограничить доступ сервисным пользователем; подробности приведены в [инструкции по VPS](project-docs/VPS_DEPLOYMENT.md).
+На сервере Ubuntu бот запускается как systemd-служба `tg-request-bot.service`. Её `ExecStart` вызывает `/opt/tg-request-bot/.venv/bin/tg-request-bot` — тот же консольный запускатель для точки входа `src/tg_request_bot/main.py`. Это предпочтительный способ на VPS: systemd передаёт переменные из `/etc/tg-request-bot/tg-request-bot.env`, перезапускает процесс при сбое и может запускать его при загрузке сервера.
+
+Если systemd-служба уже установлена на VPS, запустить бота можно командой:
+
+```sh
+sudo systemctl start tg-request-bot.service
+sudo systemctl status --no-pager tg-request-bot.service
+```
+
+Чтобы служба запускалась автоматически после перезагрузки сервера, включите её:
+
+```sh
+sudo systemctl enable --now tg-request-bot.service
+```
+
+Если код уже загружен в `/opt/tg-request-bot`, зависимости установлены, OAuth-токен Drive и файл настроек размещены согласно [инструкции по VPS](project-docs/VPS_DEPLOYMENT.md), но unit ещё не установлен, выполните:
+
+```sh
+sudo install -o root -g root -m 0644 \
+  /opt/tg-request-bot/deploy/systemd/tg-request-bot.service \
+  /etc/systemd/system/tg-request-bot.service
+sudo systemd-analyze verify /etc/systemd/system/tg-request-bot.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now tg-request-bot.service
+sudo systemctl status --no-pager tg-request-bot.service
+```
+
+Для просмотра журнала используйте `sudo journalctl -u tg-request-bot.service -f`; остановить бота можно командой `sudo systemctl stop tg-request-bot.service`, а перезапустить — `sudo systemctl restart tg-request-bot.service`.
+
+Чтобы опубликовать новые изменения, сначала отправьте коммит в GitHub из локальной копии командой `git push origin main`. Затем на сервере обновите код и перезапустите службу:
+
+```sh
+cd /opt/tg-request-bot
+sudo git pull --ff-only
+sudo /opt/uv/bin/uv sync --frozen --no-dev
+sudo systemctl restart tg-request-bot.service
+sudo systemctl status --no-pager tg-request-bot.service
+```
+
+Не загружайте в GitHub `.env`, JSON-ключ сервисного аккаунта или OAuth-токен. На VPS эти файлы должны находиться вне репозитория и быть доступны только сервисному пользователю. Первоначальную настройку пользователя, каталогов и секретов смотрите в [инструкции по VPS](project-docs/VPS_DEPLOYMENT.md).
 
 - [Архитектура](project-docs/ARCHITECTURE.md)
 - [Текущее состояние проекта](project-docs/CURRENT_STATUS.md)
