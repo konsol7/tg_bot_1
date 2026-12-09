@@ -24,10 +24,11 @@ from tg_request_bot.bot.handlers.request import (
     handle_task_description,
     handle_telegram_fallback,
     begin_request,
+    open_user_menu,
     start_request,
 )
 from tg_request_bot.bot.keyboards.main_menu import (
-    ADMIN_MENU_LABEL,
+    MENU_LABEL,
     REQUEST_MENU_LABEL,
 )
 from tg_request_bot.bot.states.request import RequestStates
@@ -120,21 +121,63 @@ async def fill_to_contact(state: FSMContext, *, username: str | None = "client")
 
 
 @pytest.mark.asyncio
-async def test_start_shows_menu_without_starting_request(
+async def test_first_start_begins_request_form(
     state: FSMContext,
     settings: Settings,
 ) -> None:
     response = message("/start")
+    submission_service = SimpleNamespace(
+        list_user_requests=AsyncMock(return_value=[]),
+        has_pending_request=AsyncMock(return_value=False),
+    )
 
-    await start_request(response, state, settings)
+    await start_request(response, state, settings, submission_service)
 
-    assert await state.get_state() is None
+    assert await state.get_state() == RequestStates.name.state
     keyboard = response.answer.await_args.kwargs["reply_markup"]
     assert [
         button.text
         for row in keyboard.keyboard
         for button in row
-    ] == [REQUEST_MENU_LABEL]
+    ] == [MENU_LABEL]
+
+
+@pytest.mark.asyncio
+async def test_returning_user_gets_menu_without_losing_state(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    response = message("/start")
+    submission_service = SimpleNamespace(
+        list_user_requests=AsyncMock(return_value=[object()])
+    )
+
+    await start_request(response, state, settings, submission_service)
+
+    assert await state.get_state() is None
+    assert "С возвращением" in response.answer.await_args.args[0]
+    assert [
+        button.text
+        for row in response.answer.await_args.kwargs["reply_markup"].keyboard
+        for button in row
+    ] == [MENU_LABEL]
+
+
+@pytest.mark.asyncio
+async def test_start_does_not_duplicate_a_request_waiting_for_sync(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    response = message("/start")
+    submission_service = SimpleNamespace(
+        list_user_requests=AsyncMock(return_value=[]),
+        has_pending_request=AsyncMock(return_value=True),
+    )
+
+    await start_request(response, state, settings, submission_service)
+
+    assert await state.get_state() is None
+    assert "синхронизируется" in response.answer.await_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -151,7 +194,47 @@ async def test_owner_start_menu_includes_admin_button(
         button.text
         for row in keyboard.keyboard
         for button in row
-    ] == [REQUEST_MENU_LABEL, ADMIN_MENU_LABEL]
+    ] == [MENU_LABEL]
+
+
+@pytest.mark.asyncio
+async def test_user_menu_preserves_draft_and_hides_admin_from_clients(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    await state.set_state(RequestStates.name)
+    await state.update_data(name="Анна")
+    response = message(MENU_LABEL, user_id=10)
+
+    await open_user_menu(response, state, settings)
+
+    assert await state.get_state() == RequestStates.name.state
+    keyboard = response.answer.await_args.kwargs["reply_markup"]
+    callback_data = [
+        button.callback_data
+        for row in keyboard.inline_keyboard
+        for button in row
+    ]
+    assert "user:draft" in callback_data
+    assert "admin:menu" not in callback_data
+
+
+@pytest.mark.asyncio
+async def test_owner_user_menu_includes_admin_panel(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    response = message(MENU_LABEL, user_id=settings.owner_telegram_id)
+
+    await open_user_menu(response, state, settings)
+
+    keyboard = response.answer.await_args.kwargs["reply_markup"]
+    callback_data = [
+        button.callback_data
+        for row in keyboard.inline_keyboard
+        for button in row
+    ]
+    assert "admin:menu" in callback_data
 
 
 @pytest.mark.asyncio
@@ -544,7 +627,7 @@ async def test_confirm_submits_request_and_clears_state(
         button.text
         for row in keyboard.keyboard
         for button in row
-    ] == [REQUEST_MENU_LABEL]
+    ] == [MENU_LABEL]
 
 
 @pytest.mark.asyncio
@@ -590,7 +673,7 @@ async def test_cancel_clears_the_request(
         button.text
         for row in keyboard.keyboard
         for button in row
-    ] == [REQUEST_MENU_LABEL]
+    ] == [MENU_LABEL]
 
 
 @pytest.mark.parametrize(

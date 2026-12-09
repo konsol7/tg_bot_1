@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -132,6 +132,45 @@ class FakeValues:
 
         return FakeRequest(append)
 
+    def batchUpdate(
+        self,
+        *,
+        body: dict[str, object],
+        spreadsheetId: str,
+    ) -> FakeRequest:
+        assert spreadsheetId == "sheet-id"
+        assert body["valueInputOption"] == "RAW"
+        updates = body["data"]
+        assert isinstance(updates, list)
+
+        def update() -> dict[str, Any]:
+            for item in updates:
+                assert isinstance(item, dict)
+                range_value = item["range"].rsplit("!", maxsplit=1)[1]
+                start, end = range_value.split(":") if ":" in range_value else (
+                    range_value,
+                    range_value,
+                )
+                start_column = "".join(
+                    character for character in start if character.isalpha()
+                )
+                start_row = int(
+                    "".join(character for character in start if character.isdigit())
+                )
+                end_column = "".join(
+                    character for character in end if character.isalpha()
+                )
+                start_index = _column_index(start_column)
+                end_index = _column_index(end_column)
+                row_index = start_row - 2
+                values = item["values"][0]
+                while len(self._parent.rows[row_index]) <= end_index:
+                    self._parent.rows[row_index].append("")
+                self._parent.rows[row_index][start_index : end_index + 1] = values
+            return {}
+
+        return FakeRequest(update)
+
 
 class FakeSpreadsheet:
     def __init__(
@@ -197,6 +236,13 @@ class FakeSpreadsheet:
             return {}
 
         return FakeRequest(update)
+
+
+def _column_index(column: str) -> int:
+    value = 0
+    for character in column:
+        value = value * 26 + ord(character.upper()) - ord("A") + 1
+    return value - 1
 
 
 def test_sheets_writes_header_then_only_one_row_per_request_id() -> None:
@@ -362,3 +408,95 @@ def test_sheets_rejects_invalid_recent_request_limit() -> None:
 
     with pytest.raises(ValueError, match="between 1 and 50"):
         client.list_recent_requests(limit=0)
+
+
+def test_sheets_lists_only_requests_for_the_telegram_user() -> None:
+    service = FakeSpreadsheet("Sheet1")
+    client = GoogleSheetsClient(service, "sheet-id")
+    for request_id, telegram_id in (("mine", 42), ("other", 99)):
+        client.append_request(
+            request_id,
+            {
+                "created_at": "2026-12-06T12:00:00+00:00",
+                "name": request_id,
+                "telegram_id": telegram_id,
+            },
+            [],
+        )
+
+    requests = client.list_user_requests(42)
+
+    assert [request.request_id for request in requests] == ["mine"]
+    assert requests[0].created_at_utc == datetime(
+        2026,
+        12,
+        6,
+        12,
+        tzinfo=timezone.utc,
+    )
+
+
+def test_sheets_allows_edits_at_48_hours_and_rejects_other_users() -> None:
+    service = FakeSpreadsheet("Sheet1")
+    client = GoogleSheetsClient(service, "sheet-id")
+    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    client.append_request(
+        "request-1",
+        {
+            "created_at": (now - timedelta(hours=48)).isoformat(),
+            "name": "Анна",
+            "task_description": "Сайт",
+            "budget": "До 10 000",
+            "deadline": "До недели",
+            "contact_method": "email",
+            "email": "anna@example.com",
+            "telegram_id": 42,
+        },
+        [],
+    )
+
+    with pytest.raises(ValueError, match="not available"):
+        client.update_user_request(
+            "request-1",
+            99,
+            {"name": "Мария"},
+            [],
+            now=now,
+        )
+
+    before, after = client.update_user_request(
+        "request-1",
+        42,
+        {"name": "Мария"},
+        [],
+        now=now,
+    )
+
+    assert before.name == "Анна"
+    assert after.name == "Мария"
+    assert service.rows[0][2] == "Мария"
+    assert service.rows[0][9] == "42"
+
+
+def test_sheets_rejects_edits_after_48_hours() -> None:
+    service = FakeSpreadsheet("Sheet1")
+    client = GoogleSheetsClient(service, "sheet-id")
+    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    client.append_request(
+        "request-1",
+        {
+            "created_at": (now - timedelta(hours=49)).isoformat(),
+            "name": "Анна",
+            "telegram_id": 42,
+        },
+        [],
+    )
+
+    with pytest.raises(ValueError, match="no longer be edited"):
+        client.update_user_request(
+            "request-1",
+            42,
+            {"name": "Мария"},
+            [],
+            now=now,
+        )

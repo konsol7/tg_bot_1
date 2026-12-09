@@ -1,5 +1,7 @@
 import sqlite3
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO
@@ -9,6 +11,10 @@ from aiogram.types import InlineKeyboardMarkup
 
 from tg_request_bot.integrations.errors import GoogleIntegrationError
 from tg_request_bot.services.attachments import AttachmentMetadata
+from tg_request_bot.services.request_admin import (
+    RequestEditExpiredError,
+    RequestSummary,
+)
 from tg_request_bot.services.request_submission import (
     RequestSubmissionService,
     build_request_payload,
@@ -26,6 +32,7 @@ class FakeDrive:
         self.folder_calls = 0
         self.uploaded: dict[tuple[str, str], str] = {}
         self.uploaded_contents: dict[tuple[str, str], bytes] = {}
+        self.trashed: list[tuple[str, str]] = []
 
     def ensure_request_folder(self, request_id: str) -> str:
         self.folder_calls += 1
@@ -49,6 +56,10 @@ class FakeDrive:
             self.uploaded_contents[key] = content
         return self.uploaded[key]
 
+    def trash_request_attachment(self, request_id: str, link: str) -> str:
+        self.trashed.append((request_id, link))
+        return "old.pdf"
+
 
 class FakeSheets:
     def __init__(self, *, fail: bool = False) -> None:
@@ -59,6 +70,7 @@ class FakeSheets:
         self.statuses: dict[str, RequestStatus] = {}
         self.client_telegram_id = 10
         self.status_updates: list[tuple[str, RequestStatus]] = []
+        self.user_requests: list[RequestSummary] = []
 
     def append_request(
         self,
@@ -86,6 +98,58 @@ class FakeSheets:
             self.statuses[request_id] = status
             self.status_updates.append((request_id, status))
         return self.client_telegram_id, changed
+
+    def list_user_requests(self, telegram_id: int) -> list[RequestSummary]:
+        return [
+            request
+            for request in self.user_requests
+            if request.telegram_id == str(telegram_id)
+        ]
+
+    def update_user_request(
+        self,
+        request_id: str,
+        telegram_id: int,
+        values: Mapping[str, str],
+        attachment_links: Sequence[str],
+        *,
+        now: datetime | None = None,
+    ) -> tuple[RequestSummary, RequestSummary]:
+        _ = now
+        if self.fail:
+            raise GoogleIntegrationError("Test failure.")
+        before = next(
+            request
+            for request in self.user_requests
+            if request.request_id == request_id
+            and request.telegram_id == str(telegram_id)
+        )
+        after = replace(
+            before,
+            name=values.get("name", before.name),
+            task_description=values.get(
+                "task_description",
+                before.task_description,
+            ),
+            budget=values.get("budget", before.budget),
+            deadline=values.get("deadline", before.deadline),
+            contact_method=values.get(
+                "contact_method",
+                before.contact_method,
+            ),
+            phone=values.get("phone", before.phone),
+            email=values.get("email", before.email),
+            telegram_username=values.get(
+                "telegram_username",
+                before.telegram_username,
+            ),
+            attachment_links="\n".join(attachment_links),
+        )
+        self.user_requests = [
+            after if request.request_id == request_id else request
+            for request in self.user_requests
+        ]
+        return before, after
 
 
 class FakeTelegramFile:
@@ -230,6 +294,108 @@ async def test_submission_downloads_and_checks_files_before_saving(
             "https://drive.google.com/request-1/folder-request-1/unique-id"
         ]
     ]
+
+
+@pytest.mark.asyncio
+async def test_user_edit_saves_changes_trashes_removed_files_and_notifies_owner(
+    tmp_path: Path,
+) -> None:
+    service, _, drive, sheets = _service(tmp_path)
+    old_link = "https://drive.google.com/file/d/old-file/view"
+    created_at_utc = datetime.now(timezone.utc) - timedelta(hours=1)
+    sheets.user_requests = [
+        RequestSummary(
+            request_id="request-1",
+            created_at=created_at_utc.astimezone().strftime("%d.%m.%Y %H:%M"),
+            name="Анна",
+            task_description="Сайт",
+            budget="До 10 000",
+            deadline="До недели",
+            contact_method="email",
+            phone="",
+            email="anna@example.com",
+            telegram_id="10",
+            telegram_username="anna",
+            attachment_links=old_link,
+            status=STATUS_LABELS[RequestStatus.REGISTERED],
+            created_at_utc=created_at_utc,
+        )
+    ]
+    bot = FakeBot(b"%PDF-1.7\n")
+    attachment: AttachmentMetadata = {
+        "file_id": "telegram-new-file",
+        "file_unique_id": "new-unique-id",
+        "file_name": "new-brief.pdf",
+        "file_size": len(bot.content),
+        "mime_type": "application/pdf",
+        "kind": "document",
+    }
+
+    result = await service.update_user_request(
+        "request-1",
+        10,
+        {"name": "Мария"},
+        [attachment],
+        [old_link],
+        bot,
+    )
+
+    assert result.changed is True
+    assert result.owner_notified is True
+    assert drive.trashed == [("request-1", old_link)]
+    assert sheets.user_requests[0].name == "Мария"
+    assert "new-unique-id" in sheets.user_requests[0].attachment_links
+    assert "new-brief.pdf" in bot.notifications[0][1]
+    assert "old.pdf" in bot.notifications[0][1]
+    assert "Анна" in bot.notifications[0][1]
+    assert "Мария" in bot.notifications[0][1]
+
+
+@pytest.mark.asyncio
+async def test_expired_request_is_rejected_before_uploading_new_attachments(
+    tmp_path: Path,
+) -> None:
+    service, _, drive, sheets = _service(tmp_path)
+    sheets.user_requests = [
+        RequestSummary(
+            request_id="request-1",
+            created_at="old",
+            name="Анна",
+            task_description="Сайт",
+            budget="До 10 000",
+            deadline="До недели",
+            contact_method="email",
+            phone="",
+            email="anna@example.com",
+            telegram_id="10",
+            telegram_username="anna",
+            attachment_links="",
+            status=STATUS_LABELS[RequestStatus.REGISTERED],
+            created_at_utc=datetime.now(timezone.utc) - timedelta(hours=49),
+        )
+    ]
+    bot = FakeBot(b"%PDF-1.7\n")
+    attachment: AttachmentMetadata = {
+        "file_id": "telegram-new-file",
+        "file_unique_id": "new-unique-id",
+        "file_name": "new-brief.pdf",
+        "file_size": len(bot.content),
+        "mime_type": "application/pdf",
+        "kind": "document",
+    }
+
+    with pytest.raises(RequestEditExpiredError):
+        await service.update_user_request(
+            "request-1",
+            10,
+            {"name": "Мария"},
+            [attachment],
+            [],
+            bot,
+        )
+
+    assert drive.folder_calls == 0
+    assert bot.requested_file_ids == []
 
 
 @pytest.mark.asyncio

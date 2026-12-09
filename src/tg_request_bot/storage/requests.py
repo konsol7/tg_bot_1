@@ -161,6 +161,21 @@ class RequestRepository:
             ).fetchall()
         return [_queued_request(row) for row in rows]
 
+    def has_pending_for_user(self, telegram_id: int) -> bool:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT request_id, payload_json, status, attempts,
+                    notification_attempts, owner_notified_at
+                FROM requests
+                WHERE status = 'pending'
+                """
+            ).fetchall()
+        return any(
+            _queued_request(row).payload.get("telegram_id") == telegram_id
+            for row in rows
+        )
+
     def list_notifications_pending(self, *, limit: int = 50) -> list[QueuedRequest]:
         with self._connect() as connection:
             rows = connection.execute(

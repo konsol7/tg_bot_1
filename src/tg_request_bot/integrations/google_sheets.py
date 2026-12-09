@@ -1,11 +1,15 @@
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from googleapiclient.discovery import Resource
 
 from .errors import GoogleIntegrationError
-from tg_request_bot.services.request_admin import RequestSummary
+from tg_request_bot.services.request_admin import (
+    RequestEditExpiredError,
+    RequestEditNotAllowedError,
+    RequestSummary,
+)
 from tg_request_bot.services.request_status import (
     RequestStatus,
     STATUS_COLORS,
@@ -262,6 +266,229 @@ class GoogleSheetsClient:
                 )
             )
         return requests
+
+    def list_user_requests(self, telegram_id: int) -> list[RequestSummary]:
+        sheet_title, _, _ = self._first_sheet_properties()
+        self._ensure_headers(sheet_title)
+        try:
+            result = (
+                self._service.spreadsheets()
+                .values()
+                .get(
+                    spreadsheetId=self._spreadsheet_id,
+                    range=_quoted_range(sheet_title, "A2:M"),
+                    valueRenderOption="UNFORMATTED_VALUE",
+                )
+                .execute()
+            )
+        except Exception as error:
+            raise GoogleIntegrationError(
+                "Could not read the user's requests from Google Sheets."
+            ) from error
+        if not isinstance(result, dict) or not isinstance(
+            result.get("values", []),
+            list,
+        ):
+            raise GoogleIntegrationError(
+                "Google Sheets returned invalid user request data."
+            )
+
+        requests: list[RequestSummary] = []
+        rows = result.get("values", [])
+        for row in rows:
+            if not isinstance(row, list):
+                raise GoogleIntegrationError(
+                    "Google Sheets returned an invalid request row."
+                )
+            if not row or not isinstance(row[0], str) or not row[0]:
+                continue
+            try:
+                row_telegram_id = _telegram_id_from_row(row)
+            except GoogleIntegrationError:
+                continue
+            if row_telegram_id == telegram_id:
+                requests.append(_request_summary(row))
+        return list(reversed(requests[-10:]))
+
+    def update_user_request(
+        self,
+        request_id: str,
+        telegram_id: int,
+        values: Mapping[str, str],
+        attachment_links: Sequence[str],
+        *,
+        now: datetime | None = None,
+    ) -> tuple[RequestSummary, RequestSummary]:
+        editable_columns = {
+            "name": 2,
+            "task_description": 3,
+            "budget": 4,
+            "deadline": 5,
+            "contact_method": 6,
+            "phone": 7,
+            "email": 8,
+            "telegram_username": 10,
+        }
+        if set(values) - editable_columns.keys():
+            raise ValueError("The request update contains an unsupported field.")
+        if any(not isinstance(value, str) for value in values.values()):
+            raise ValueError("Request update values must be strings.")
+        if any(not isinstance(link, str) or not link for link in attachment_links):
+            raise ValueError("Request attachment links must be non-empty strings.")
+
+        sheet_title, _, _ = self._first_sheet_properties()
+        self._ensure_headers(sheet_title)
+        try:
+            result = (
+                self._service.spreadsheets()
+                .values()
+                .get(
+                    spreadsheetId=self._spreadsheet_id,
+                    range=_quoted_range(sheet_title, "A2:M"),
+                    valueRenderOption="UNFORMATTED_VALUE",
+                )
+                .execute()
+            )
+        except Exception as error:
+            raise GoogleIntegrationError(
+                "Could not read the request before editing it."
+            ) from error
+        if not isinstance(result, dict) or not isinstance(
+            result.get("values", []),
+            list,
+        ):
+            raise GoogleIntegrationError(
+                "Google Sheets returned invalid request edit data."
+            )
+
+        rows = result.get("values", [])
+        for index, row in enumerate(rows, start=2):
+            if not isinstance(row, list):
+                raise GoogleIntegrationError(
+                    "Google Sheets returned an invalid request row."
+                )
+            if not row or row[0] != request_id:
+                continue
+            try:
+                owner_id = _telegram_id_from_row(row)
+            except GoogleIntegrationError as error:
+                raise RequestEditNotAllowedError(
+                    "The request is not available for editing."
+                ) from error
+            if owner_id != telegram_id:
+                raise RequestEditNotAllowedError(
+                    "The request is not available for editing."
+                )
+
+            before = _request_summary(row)
+            created_at = before.created_at_utc
+            current_time = now or datetime.now(timezone.utc)
+            if current_time.tzinfo is None:
+                raise ValueError("The current time must include a timezone.")
+            if (
+                created_at is None
+                or current_time.astimezone(timezone.utc) < created_at
+                or current_time.astimezone(timezone.utc) - created_at
+                > timedelta(hours=48)
+            ):
+                raise RequestEditExpiredError(
+                    "The request can no longer be edited."
+                )
+
+            updated_values = {
+                field: getattr(before, field)
+                for field in editable_columns
+            }
+            updated_values.update(values)
+            required_fields = (
+                "name",
+                "task_description",
+                "budget",
+                "deadline",
+                "contact_method",
+            )
+            if any(not updated_values[field].strip() for field in required_fields):
+                raise ValueError("Required request fields cannot be empty.")
+            if updated_values["contact_method"] not in {
+                "telegram",
+                "phone",
+                "email",
+            }:
+                raise ValueError("The request contact method is invalid.")
+
+            links = "\n".join(attachment_links)
+            after = RequestSummary(
+                request_id=before.request_id,
+                created_at=before.created_at,
+                name=updated_values["name"],
+                task_description=updated_values["task_description"],
+                budget=updated_values["budget"],
+                deadline=updated_values["deadline"],
+                contact_method=updated_values["contact_method"],
+                phone=updated_values["phone"],
+                email=updated_values["email"],
+                telegram_id=before.telegram_id,
+                telegram_username=updated_values["telegram_username"],
+                attachment_links=links,
+                status=before.status,
+                created_at_utc=created_at,
+            )
+            updates: list[dict[str, object]] = []
+            if any(
+                getattr(before, field) != getattr(after, field)
+                for field in editable_columns
+            ):
+                updates.append(
+                    {
+                        "range": _quoted_range(sheet_title, f"C{index}:I{index}"),
+                        "values": [[
+                            after.name,
+                            after.task_description,
+                            after.budget,
+                            after.deadline,
+                            after.contact_method,
+                            after.phone,
+                            after.email,
+                        ]],
+                    }
+                )
+            if before.telegram_username != after.telegram_username:
+                updates.append(
+                    {
+                        "range": _quoted_range(sheet_title, f"K{index}"),
+                        "values": [[after.telegram_username]],
+                    }
+                )
+            if before.attachment_links != after.attachment_links:
+                updates.append(
+                    {
+                        "range": _quoted_range(sheet_title, f"L{index}"),
+                        "values": [[after.attachment_links]],
+                    }
+                )
+            if updates:
+                try:
+                    (
+                        self._service.spreadsheets()
+                        .values()
+                        .batchUpdate(
+                            spreadsheetId=self._spreadsheet_id,
+                            body={
+                                "valueInputOption": "RAW",
+                                "data": updates,
+                            },
+                        )
+                        .execute()
+                    )
+                except Exception as error:
+                    raise GoogleIntegrationError(
+                        "Could not save the request changes to Google Sheets."
+                    ) from error
+            return before, after
+
+        raise RequestEditNotAllowedError(
+            "The request is not available for editing."
+        )
 
     def _first_sheet_properties(self) -> tuple[str, int, list[dict[str, object]]]:
         try:
@@ -619,6 +846,57 @@ def _cell_text(row: list[object], index: int) -> str:
     if index >= len(row) or row[index] is None:
         return ""
     return str(row[index])
+
+
+def _request_summary(row: list[object]) -> RequestSummary:
+    created_at_utc = _sheet_timestamp_to_utc(row[1] if len(row) > 1 else None)
+    return RequestSummary(
+        request_id=_cell_text(row, 0),
+        created_at=created_at_utc.astimezone(_MOSCOW).strftime("%d.%m.%Y %H:%M"),
+        name=_cell_text(row, 2),
+        task_description=_cell_text(row, 3),
+        budget=_cell_text(row, 4),
+        deadline=_cell_text(row, 5),
+        contact_method=_cell_text(row, 6),
+        phone=_cell_text(row, 7),
+        email=_cell_text(row, 8),
+        telegram_id=_cell_text(row, 9),
+        telegram_username=_cell_text(row, 10),
+        attachment_links=_cell_text(row, 11),
+        status=(
+            _cell_text(row, 12)
+            or STATUS_LABELS[RequestStatus.REGISTERED]
+        ),
+        created_at_utc=created_at_utc,
+    )
+
+
+def _sheet_timestamp_to_utc(value: object) -> datetime:
+    if isinstance(value, bool):
+        raise GoogleIntegrationError(
+            "A request timestamp has an invalid value."
+        )
+    if isinstance(value, (int, float)):
+        timestamp = _SHEETS_EPOCH + timedelta(days=float(value))
+        return (
+            timestamp.replace(tzinfo=_MOSCOW)
+            .astimezone(timezone.utc)
+            .replace(microsecond=0)
+        )
+    if isinstance(value, str) and value:
+        try:
+            timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            try:
+                timestamp = datetime.strptime(value, "%d.%m.%Y %H:%M")
+            except ValueError as error:
+                raise GoogleIntegrationError(
+                    "A request timestamp is not in a supported format."
+                ) from error
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=_MOSCOW)
+        return timestamp.astimezone(timezone.utc)
+    raise GoogleIntegrationError("A request timestamp is missing.")
 
 
 def _timestamp_to_sheets_serial(value: str) -> float:
