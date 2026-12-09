@@ -11,6 +11,7 @@
 - Запись каждой подтверждённой заявки в Google Sheets и очередь повторов на случай временного сбоя.
 - Вложения загружаются в закрытую папку приложения в Google Drive; ссылки сохраняются в Google Sheets и отправляются владельцу в уведомлении.
 - Владелец меняет статус заявки кнопками в Telegram; клиент получает уведомление о новом статусе.
+- Команда `/admin` открывает защищённую панель владельца: список последних 10 заявок, подробности и управление статусом.
 - В Google Sheets отображаются дата и время поступления по Москве, а статусы выделяются цветом.
 
 Статусы заявки: «Зарегистрирована» (начальное состояние), «Заявка принята», «В работе» и «Выполнена». В таблице им соответствуют серый, синий, оранжевый и зелёный цвета. В Telegram цвет обозначается эмодзи, так как кнопки Telegram не поддерживают произвольные цвета.
@@ -59,14 +60,14 @@
 
 ### 9. Проверка и текущее состояние
 
-Локальный набор тестов проверяет сценарии бота, повторную синхронизацию, работу Google-интеграций, статусы и время. Последняя полная проверка завершилась результатом `79 passed`; также прошли `compileall`, `uv lock --check` и `git diff --check`.
+Локальный набор тестов проверяет сценарии бота, повторную синхронизацию, работу Google-интеграций, статусы, время и панель владельца. Текущая проверка завершилась результатом `86 passed`; также прошли `compileall`, `uv lock --check` и `git diff --check`.
 
-Живой синтетический тест подтвердил загрузку вложения в Drive, запись строки в Sheets и отправку уведомления владельцу. Полный клиентский диалог в Telegram и миграция действующей Google-таблицы отдельно не проверялись. На VPS бот ещё не развёрнут.
+Живой синтетический тест подтвердил загрузку вложения в Drive, запись строки в Sheets и отправку уведомления владельцу. Полный клиентский диалог в Telegram и миграция действующей Google-таблицы отдельно не проверялись. Владелец сообщил, что развернул бота на VPS; VPS ассистентом не изменялся.
 
 ## Технологии, которые я применил
 
 - **Python 3.12** — язык проекта.
-- **aiogram 3** и **Telegram Bot API** — диалог с клиентом, FSM, Long Polling и кнопки статусов для владельца.
+- **aiogram 3** и **Telegram Bot API** — диалог с клиентом, FSM, Long Polling, панель `/admin` и кнопки статусов для владельца.
 - **Google Sheets API** — хранение строк заявок, времени поступления и статусов.
 - **Google Drive API и OAuth 2.0** — загрузка вложений от имени владельца в закрытую папку; доступ ограничен `drive.file`.
 - **Google service account** — доступ к Google Sheets отдельно от OAuth-доступа к Drive.
@@ -74,7 +75,7 @@
 - **`uv`, `pyproject.toml` и `uv.lock`** — управление зависимостями и виртуальным окружением.
 - **`pytest`** — автоматические тесты; внешние сервисы в обычном тестовом наборе заменяются заглушками.
 - **`zoneinfo` и `tzdata`** — перевод времени заявки в часовой пояс `Europe/Moscow`.
-- **systemd и Ubuntu 24.04 LTS** — предусмотренный вариант будущего размещения на VPS; развёртывание пока не выполнялось.
+- **systemd и Ubuntu 24.04 LTS** — запуск и автоматический перезапуск бота на VPS.
 
 ## Права на использование и коммерческое применение
 
@@ -161,7 +162,7 @@ uv run python -m compileall -q src tests
 
 ## VPS и дополнительные документы
 
-На сервере Ubuntu бот запускается как systemd-служба `tg-request-bot.service`. Её `ExecStart` вызывает `/opt/tg-request-bot/.venv/bin/tg-request-bot` — тот же консольный запускатель для точки входа `src/tg_request_bot/main.py`. Это предпочтительный способ на VPS: systemd передаёт переменные из `/etc/tg-request-bot/tg-request-bot.env`, перезапускает процесс при сбое и может запускать его при загрузке сервера.
+На сервере Ubuntu бот запускается как systemd-служба `tg-request-bot.service`. В этой конфигурации `WorkingDirectory` — `/opt/tg_bot_1`, а `ExecStart` — `/opt/tg_bot_1/venv/bin/tg-request-bot`. Это тот же консольный запускатель для точки входа `src/tg_request_bot/main.py`. systemd передаёт переменные из `/etc/tg-request-bot/tg-request-bot.env`, перезапускает процесс при сбое и запускает его после перезагрузки сервера.
 
 Если systemd-служба уже установлена на VPS, запустить бота можно командой:
 
@@ -176,11 +177,11 @@ sudo systemctl status --no-pager tg-request-bot.service
 sudo systemctl enable --now tg-request-bot.service
 ```
 
-Если код уже загружен в `/opt/tg-request-bot`, зависимости установлены, OAuth-токен Drive и файл настроек размещены согласно [инструкции по VPS](project-docs/VPS_DEPLOYMENT.md), но unit ещё не установлен, выполните:
+Если код уже загружен в `/opt/tg_bot_1`, зависимости установлены, OAuth-токен Drive и файл настроек размещены согласно [инструкции по VPS](project-docs/VPS_DEPLOYMENT.md), но unit ещё не установлен, выполните:
 
 ```sh
 sudo install -o root -g root -m 0644 \
-  /opt/tg-request-bot/deploy/systemd/tg-request-bot.service \
+  /opt/tg_bot_1/deploy/systemd/tg-request-bot.service \
   /etc/systemd/system/tg-request-bot.service
 sudo systemd-analyze verify /etc/systemd/system/tg-request-bot.service
 sudo systemctl daemon-reload
@@ -190,17 +191,21 @@ sudo systemctl status --no-pager tg-request-bot.service
 
 Для просмотра журнала используйте `sudo journalctl -u tg-request-bot.service -f`; остановить бота можно командой `sudo systemctl stop tg-request-bot.service`, а перезапустить — `sudo systemctl restart tg-request-bot.service`.
 
-Чтобы опубликовать новые изменения, сначала отправьте коммит в GitHub из локальной копии командой `git push origin main`. Затем на сервере обновите код и перезапустите службу:
+Чтобы опубликовать новые изменения, сначала отправьте проверенный коммит в GitHub из локальной копии командой `git push origin main`. Затем на VPS проверьте состояние репозитория и обновите код:
 
 ```sh
-cd /opt/tg-request-bot
-sudo git pull --ff-only
-sudo /opt/uv/bin/uv sync --frozen --no-dev
+cd /opt/tg_bot_1
+git status --short
+git fetch origin
+git status -sb
+git pull --ff-only origin main
+sudo env UV_PROJECT_ENVIRONMENT=/opt/tg_bot_1/venv \
+  /opt/uv/bin/uv sync --frozen --no-dev
 sudo systemctl restart tg-request-bot.service
 sudo systemctl status --no-pager tg-request-bot.service
 ```
 
-Не загружайте в GitHub `.env`, JSON-ключ сервисного аккаунта или OAuth-токен. На VPS эти файлы должны находиться вне репозитория и быть доступны только сервисному пользователю. Первоначальную настройку пользователя, каталогов и секретов смотрите в [инструкции по VPS](project-docs/VPS_DEPLOYMENT.md).
+Если `git status --short` показывает изменённые отслеживаемые файлы или ветки разошлись, остановитесь и сначала разберитесь с состоянием; не используйте принудительный сброс. Не загружайте в GitHub `.env`, JSON-ключ сервисного аккаунта или OAuth-токен. На VPS эти файлы должны находиться вне репозитория и быть доступны только сервисному пользователю. Команда `/admin` доступна только Telegram ID из `OWNER_TELEGRAM_ID`. Подробный порядок первоначальной настройки, безопасного хранения секретов и обновлений смотрите в [инструкции по VPS](project-docs/VPS_DEPLOYMENT.md).
 
 - [Архитектура](project-docs/ARCHITECTURE.md)
 - [Текущее состояние проекта](project-docs/CURRENT_STATUS.md)

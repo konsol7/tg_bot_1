@@ -17,6 +17,7 @@ from tg_request_bot.services.attachments import (
     validate_file_content,
 )
 from tg_request_bot.services.notifications import format_owner_notification
+from tg_request_bot.services.request_admin import RequestSummary
 from tg_request_bot.services.request_status import (
     RequestStatus,
     build_owner_status_keyboard,
@@ -74,6 +75,8 @@ class SheetsClient(Protocol):
         request_id: str,
         status: RequestStatus,
     ) -> tuple[int, bool]: ...
+
+    def list_recent_requests(self, limit: int = 10) -> list[RequestSummary]: ...
 
 
 class DriveClient(Protocol):
@@ -191,6 +194,15 @@ class RequestSubmissionService:
             )
             return StatusUpdateResult(changed=True, client_notified=False)
         return StatusUpdateResult(changed=True, client_notified=True)
+
+    async def list_recent_requests(
+        self,
+        limit: int = 10,
+    ) -> list[RequestSummary]:
+        return await asyncio.to_thread(
+            self._sheets.list_recent_requests,
+            limit,
+        )
 
     async def sync_owner_notifications(self, bot: TelegramFileClient) -> None:
         requests = await asyncio.to_thread(

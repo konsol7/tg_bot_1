@@ -9,6 +9,11 @@ from aiogram.fsm.state import State
 from aiogram.types import CallbackQuery, Message, ReplyKeyboardRemove
 
 from tg_request_bot.integrations.errors import GoogleIntegrationError
+from tg_request_bot.bot.keyboards.admin import (
+    admin_panel_keyboard,
+    admin_request_keyboard,
+    admin_requests_keyboard,
+)
 from tg_request_bot.bot.keyboards.request import (
     ATTACHMENT_OPTIONS,
     CONTACT_OPTIONS,
@@ -39,6 +44,7 @@ from tg_request_bot.services.request_flow import (
     validate_name,
     validate_task_description,
 )
+from tg_request_bot.services.request_admin import format_request_details
 from tg_request_bot.services.request_submission import (
     RequestSubmissionService,
     build_request_payload,
@@ -46,7 +52,6 @@ from tg_request_bot.services.request_submission import (
 )
 from tg_request_bot.services.request_status import (
     STATUS_LABELS,
-    RequestStatus,
     parse_request_status,
 )
 from tg_request_bot.storage.requests import RequestStoreError
@@ -121,6 +126,24 @@ async def start_request(message: Message, state: FSMContext) -> None:
         "командой /cancel.\n\n"
         "Как вас зовут?",
         reply_markup=ReplyKeyboardRemove(),
+    )
+
+
+@router.message(Command("admin"))
+async def open_admin_panel(
+    message: Message,
+    settings: Settings,
+) -> None:
+    if (
+        message.from_user is None
+        or message.from_user.id != settings.owner_telegram_id
+    ):
+        await message.answer("Панель доступна только владельцу бота.")
+        return
+    await message.answer(
+        "Панель владельца. Здесь можно посмотреть последние заявки "
+        "и изменить их статусы.",
+        reply_markup=admin_panel_keyboard(),
     )
 
 
@@ -636,6 +659,103 @@ async def handle_request_status_callback(
             "не отправлено.",
             show_alert=True,
         )
+
+
+@router.callback_query(F.data.startswith("admin:"))
+async def handle_admin_panel_callback(
+    callback: CallbackQuery,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    if callback.from_user.id != settings.owner_telegram_id:
+        await callback.answer(
+            "Панель доступна только владельцу бота.",
+            show_alert=True,
+        )
+        return
+    if submission_service is None:
+        await callback.answer(
+            "Панель заявок не настроена.",
+            show_alert=True,
+        )
+        return
+
+    message = callback.message
+    if not isinstance(message, Message):
+        await callback.answer(
+            "Не удалось открыть панель из этого сообщения.",
+            show_alert=True,
+        )
+        return
+
+    parts = (callback.data or "").split(":", maxsplit=2)
+    if parts == ["admin", "menu"]:
+        await message.answer(
+            "Панель владельца.",
+            reply_markup=admin_panel_keyboard(),
+        )
+        await callback.answer()
+        return
+
+    if parts == ["admin", "list"]:
+        try:
+            requests = await submission_service.list_recent_requests(limit=10)
+        except GoogleIntegrationError as error:
+            logger.warning(
+                "Could not load admin request list (%s).",
+                type(error).__name__,
+            )
+            await callback.answer(
+                "Не удалось загрузить заявки из Google Sheets.",
+                show_alert=True,
+            )
+            return
+        if not requests:
+            await message.answer(
+                "В таблице пока нет заявок.",
+                reply_markup=admin_panel_keyboard(),
+            )
+        else:
+            await message.answer(
+                "Последние заявки (сначала новые). Нажмите на заявку, "
+                "чтобы посмотреть подробности и изменить статус.",
+                reply_markup=admin_requests_keyboard(requests),
+            )
+        await callback.answer()
+        return
+
+    if len(parts) == 3 and parts[:2] == ["admin", "request"] and parts[2]:
+        request_id = parts[2]
+        try:
+            requests = await submission_service.list_recent_requests(limit=10)
+        except GoogleIntegrationError as error:
+            logger.warning(
+                "Could not load admin request details (%s).",
+                type(error).__name__,
+            )
+            await callback.answer(
+                "Не удалось загрузить заявку из Google Sheets.",
+                show_alert=True,
+            )
+            return
+        request = next(
+            (item for item in requests if item.request_id == request_id),
+            None,
+        )
+        if request is None:
+            await callback.answer(
+                "Заявка не найдена в списке последних 10.",
+                show_alert=True,
+            )
+            return
+        await message.answer(
+            format_request_details(request),
+            reply_markup=admin_request_keyboard(request_id),
+        )
+        await callback.answer()
+        return
+
+    await callback.answer("Неизвестная команда панели.", show_alert=True)
 
 
 def get_request_router() -> Router:

@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 from googleapiclient.discovery import Resource
 
 from .errors import GoogleIntegrationError
+from tg_request_bot.services.request_admin import RequestSummary
 from tg_request_bot.services.request_status import (
     RequestStatus,
     STATUS_COLORS,
@@ -164,6 +165,103 @@ class GoogleSheetsClient:
         raise GoogleIntegrationError(
             "The request was not found in Google Sheets."
         )
+
+    def list_recent_requests(self, limit: int = 10) -> list[RequestSummary]:
+        if not 1 <= limit <= 50:
+            raise ValueError("Request list limit must be between 1 and 50.")
+        sheet_title, _, _ = self._first_sheet_properties()
+        self._ensure_headers(sheet_title)
+        try:
+            id_result = (
+                self._service.spreadsheets()
+                .values()
+                .get(
+                    spreadsheetId=self._spreadsheet_id,
+                    range=_quoted_range(sheet_title, "A2:A"),
+                )
+                .execute()
+            )
+        except Exception as error:
+            raise GoogleIntegrationError(
+                "Could not read recent request IDs from Google Sheets."
+            ) from error
+        if not isinstance(id_result, dict) or not isinstance(
+            id_result.get("values", []),
+            list,
+        ):
+            raise GoogleIntegrationError(
+                "Google Sheets returned invalid recent request IDs."
+            )
+
+        id_rows = id_result.get("values", [])
+        last_row = max(
+            (
+                index + 2
+                for index, row in enumerate(id_rows)
+                if isinstance(row, list) and row and row[0]
+            ),
+            default=1,
+        )
+        if last_row < 2:
+            return []
+
+        first_row = max(2, last_row - limit + 1)
+        try:
+            result = (
+                self._service.spreadsheets()
+                .values()
+                .get(
+                    spreadsheetId=self._spreadsheet_id,
+                    range=_quoted_range(
+                        sheet_title,
+                        f"A{first_row}:M{last_row}",
+                    ),
+                    valueRenderOption="FORMATTED_VALUE",
+                )
+                .execute()
+            )
+        except Exception as error:
+            raise GoogleIntegrationError(
+                "Could not read recent requests from Google Sheets."
+            ) from error
+        if not isinstance(result, dict) or not isinstance(
+            result.get("values", []),
+            list,
+        ):
+            raise GoogleIntegrationError(
+                "Google Sheets returned invalid recent request data."
+            )
+
+        requests: list[RequestSummary] = []
+        rows = result.get("values", [])
+        for row in reversed(rows):
+            if not isinstance(row, list):
+                raise GoogleIntegrationError(
+                    "Google Sheets returned an invalid request row."
+                )
+            if not row or not isinstance(row[0], str) or not row[0]:
+                continue
+            requests.append(
+                RequestSummary(
+                    request_id=row[0],
+                    created_at=_cell_text(row, 1),
+                    name=_cell_text(row, 2),
+                    task_description=_cell_text(row, 3),
+                    budget=_cell_text(row, 4),
+                    deadline=_cell_text(row, 5),
+                    contact_method=_cell_text(row, 6),
+                    phone=_cell_text(row, 7),
+                    email=_cell_text(row, 8),
+                    telegram_id=_cell_text(row, 9),
+                    telegram_username=_cell_text(row, 10),
+                    attachment_links=_cell_text(row, 11),
+                    status=(
+                        _cell_text(row, 12)
+                        or STATUS_LABELS[RequestStatus.REGISTERED]
+                    ),
+                )
+            )
+        return requests
 
     def _first_sheet_properties(self) -> tuple[str, int, list[dict[str, object]]]:
         try:
@@ -515,6 +613,12 @@ def _row_values(
 
 def _string(value: object) -> str:
     return "" if value is None else str(value)
+
+
+def _cell_text(row: list[object], index: int) -> str:
+    if index >= len(row) or row[index] is None:
+        return ""
+    return str(row[index])
 
 
 def _timestamp_to_sheets_serial(value: str) -> float:

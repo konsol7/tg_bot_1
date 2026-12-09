@@ -35,11 +35,32 @@ class FakeValues:
         spreadsheetId: str,
         valueRenderOption: str | None = None,
     ) -> FakeRequest:
+        _ = valueRenderOption
         assert spreadsheetId == "sheet-id"
         self._parent.ranges.append(range)
         if range.endswith("!A1:M1"):
             values = [self._parent.headers] if self._parent.headers else []
             return FakeRequest(lambda: {"values": values})
+        if range.endswith("!A2:A"):
+            return FakeRequest(
+                lambda: {
+                    "values": [[row[0]] if row else [] for row in self._parent.rows]
+                }
+            )
+        if "!A" in range and ":M" in range:
+            cell_range = range.rsplit("!", maxsplit=1)[1]
+            row_range = cell_range.removeprefix("A").split(":M", maxsplit=1)
+            start_row = int(row_range[0])
+            end_row = (
+                int(row_range[1])
+                if row_range[1]
+                else len(self._parent.rows) + 1
+            )
+            return FakeRequest(
+                lambda: {
+                    "values": self._parent.rows[start_row - 2 : end_row - 1]
+                }
+            )
         if range.endswith("!B2:B"):
             return FakeRequest(
                 lambda: {
@@ -299,3 +320,45 @@ def test_sheets_status_update_rejects_missing_request() -> None:
 
     with pytest.raises(GoogleIntegrationError, match="not found"):
         client.update_status("missing", RequestStatus.COMPLETED)
+
+
+def test_sheets_lists_recent_requests_newest_first_and_respects_limit() -> None:
+    service = FakeSpreadsheet("Sheet1")
+    client = GoogleSheetsClient(service, "sheet-id")
+    for request_id, name in (
+        ("request-1", "Анна"),
+        ("request-2", "Борис"),
+        ("request-3", "Вера"),
+    ):
+        client.append_request(
+            request_id,
+            {
+                "created_at": "2026-12-06T12:00:00+00:00",
+                "name": name,
+                "task_description": f"Задача {name}",
+                "contact_method": "email",
+                "email": f"{name.lower()}@example.com",
+                "telegram_id": 42,
+            },
+            [],
+        )
+
+    requests = client.list_recent_requests(limit=2)
+
+    assert [request.request_id for request in requests] == [
+        "request-3",
+        "request-2",
+    ]
+    assert requests[0].name == "Вера"
+    assert requests[0].status == STATUS_LABELS[RequestStatus.REGISTERED]
+    assert service.ranges[-2:] == [
+        "'Sheet1'!A2:A",
+        "'Sheet1'!A3:M4",
+    ]
+
+
+def test_sheets_rejects_invalid_recent_request_limit() -> None:
+    client = GoogleSheetsClient(FakeSpreadsheet("Sheet1"), "sheet-id")
+
+    with pytest.raises(ValueError, match="between 1 and 50"):
+        client.list_recent_requests(limit=0)
