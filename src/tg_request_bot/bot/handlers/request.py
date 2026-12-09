@@ -14,6 +14,11 @@ from tg_request_bot.bot.keyboards.admin import (
     admin_request_keyboard,
     admin_requests_keyboard,
 )
+from tg_request_bot.bot.keyboards.main_menu import (
+    ADMIN_MENU_LABEL,
+    REQUEST_MENU_LABEL,
+    main_menu_keyboard,
+)
 from tg_request_bot.bot.keyboards.request import (
     ATTACHMENT_OPTIONS,
     CONTACT_OPTIONS,
@@ -115,7 +120,23 @@ async def _continue_after_edit(
 
 
 @router.message(CommandStart())
-async def start_request(message: Message, state: FSMContext) -> None:
+async def start_request(
+    message: Message,
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    await state.clear()
+    await message.answer(
+        "Здравствуйте! Выберите действие в меню ниже.\n"
+        "Чтобы оформить заявку, нажмите «Оставить заявку».",
+        reply_markup=main_menu_keyboard(
+            is_owner=_is_owner(message, settings)
+        ),
+    )
+
+
+@router.message(F.text == REQUEST_MENU_LABEL)
+async def begin_request(message: Message, state: FSMContext) -> None:
     await state.clear()
     await state.set_state(RequestStates.name)
     await message.answer(
@@ -129,6 +150,7 @@ async def start_request(message: Message, state: FSMContext) -> None:
     )
 
 
+@router.message(F.text == ADMIN_MENU_LABEL)
 @router.message(Command("admin"))
 async def open_admin_panel(
     message: Message,
@@ -148,11 +170,17 @@ async def open_admin_panel(
 
 
 @router.message(Command("cancel"))
-async def cancel_request(message: Message, state: FSMContext) -> None:
+async def cancel_request(
+    message: Message,
+    state: FSMContext,
+    settings: Settings,
+) -> None:
     await state.clear()
     await message.answer(
-        "Заполнение заявки отменено. Чтобы начать заново, отправьте /start.",
-        reply_markup=ReplyKeyboardRemove(),
+        "Заполнение заявки отменено. Выберите действие в меню ниже.",
+        reply_markup=main_menu_keyboard(
+            is_owner=_is_owner(message, settings)
+        ),
     )
 
 
@@ -506,6 +534,7 @@ async def handle_attachment_action(message: Message, state: FSMContext) -> None:
 async def handle_review(
     message: Message,
     state: FSMContext,
+    settings: Settings,
     submission_service: RequestSubmissionService | None = None,
 ) -> None:
     value = message.text or ""
@@ -517,7 +546,7 @@ async def handle_review(
         )
         return
     if value == "Отменить заявку":
-        await cancel_request(message, state)
+        await cancel_request(message, state, settings)
         return
     if value == "Отправить заявку":
         if submission_service is None:
@@ -589,7 +618,12 @@ async def handle_review(
             )
         else:
             response = f"Заявка {request_id} сохранена. Спасибо!"
-        await message.answer(response, reply_markup=ReplyKeyboardRemove())
+        await message.answer(
+            response,
+            reply_markup=main_menu_keyboard(
+                is_owner=_is_owner(message, settings)
+            ),
+        )
         await state.clear()
         return
     if value not in REVIEW_OPTIONS:
@@ -597,6 +631,13 @@ async def handle_review(
             "Проверьте заявку и выберите действие кнопкой ниже.",
             reply_markup=review_keyboard(),
         )
+
+
+def _is_owner(message: Message, settings: Settings) -> bool:
+    return (
+        message.from_user is not None
+        and message.from_user.id == settings.owner_telegram_id
+    )
 
 
 @router.callback_query(F.data.startswith("s:"))
