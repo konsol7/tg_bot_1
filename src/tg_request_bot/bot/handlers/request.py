@@ -1,14 +1,31 @@
 import logging
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State
-from aiogram.types import CallbackQuery, Message, ReplyKeyboardRemove
+from aiogram.types import CallbackQuery, Message
 
 from tg_request_bot.integrations.errors import GoogleIntegrationError
+from tg_request_bot.bot.keyboards.admin import (
+    admin_panel_keyboard,
+    admin_request_keyboard,
+    admin_requests_keyboard,
+)
+from tg_request_bot.bot.keyboards.main_menu import (
+    ADMIN_MENU_LABEL,
+    MENU_LABEL,
+    REQUEST_MENU_LABEL,
+    main_menu_keyboard,
+)
+from tg_request_bot.bot.keyboards.user_menu import (
+    user_menu_keyboard,
+    user_request_keyboard,
+    user_requests_keyboard,
+)
 from tg_request_bot.bot.keyboards.request import (
     ATTACHMENT_OPTIONS,
     CONTACT_OPTIONS,
@@ -21,6 +38,8 @@ from tg_request_bot.bot.keyboards.request import (
     edit_keyboard,
     phone_keyboard,
     review_keyboard,
+    submitted_attachment_keyboard,
+    submitted_edit_keyboard,
     telegram_fallback_keyboard,
 )
 from tg_request_bot.bot.states.request import RequestStates
@@ -39,6 +58,12 @@ from tg_request_bot.services.request_flow import (
     validate_name,
     validate_task_description,
 )
+from tg_request_bot.services.request_admin import (
+    RequestEditExpiredError,
+    RequestEditNotAllowedError,
+    RequestSummary,
+    format_request_details,
+)
 from tg_request_bot.services.request_submission import (
     RequestSubmissionService,
     build_request_payload,
@@ -46,7 +71,6 @@ from tg_request_bot.services.request_submission import (
 )
 from tg_request_bot.services.request_status import (
     STATUS_LABELS,
-    RequestStatus,
     parse_request_status,
 )
 from tg_request_bot.storage.requests import RequestStoreError
@@ -64,11 +88,87 @@ _EDIT_TARGETS = {
 }
 
 
+def _is_request_editable(
+    request: RequestSummary,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    if request.created_at_utc is None:
+        return False
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        raise ValueError("The current time must include a timezone.")
+    elapsed = current_time.astimezone(timezone.utc) - request.created_at_utc
+    return timedelta(0) <= elapsed <= timedelta(hours=48)
+
+
+def _submitted_edit_preview(data: dict[str, object]) -> str:
+    original = data.get("original_request")
+    if not isinstance(original, dict):
+        raise RuntimeError("Submitted request edit data is incomplete.")
+    existing_links = data.get("existing_attachment_links", [])
+    removed_links = data.get("removed_attachment_links", [])
+    new_attachments = data.get("attachments", [])
+    if not isinstance(existing_links, list) or not isinstance(removed_links, list):
+        raise RuntimeError("Submitted request attachment data is invalid.")
+    links = [link for link in existing_links if link not in removed_links]
+    if isinstance(new_attachments, list):
+        links.extend(
+            f"Новый файл: {item['file_name']}"
+            for item in new_attachments
+            if isinstance(item, dict) and isinstance(item.get("file_name"), str)
+        )
+    preview = RequestSummary(
+        request_id=str(original["request_id"]),
+        created_at=str(original["created_at"]),
+        name=str(data.get("name") or ""),
+        task_description=str(data.get("task_description") or ""),
+        budget=str(data.get("budget") or ""),
+        deadline=str(data.get("deadline") or ""),
+        contact_method=str(data.get("contact_method") or ""),
+        phone=str(data.get("phone") or ""),
+        email=str(data.get("email") or ""),
+        telegram_id=str(original.get("telegram_id") or ""),
+        telegram_username=str(original.get("telegram_username") or ""),
+        attachment_links="\n".join(str(link) for link in links),
+        status=str(original["status"]),
+    )
+    return format_request_details(preview)
+
+
+def _attachment_keyboard(data: dict[str, object]):
+    if data.get("submitted_edit"):
+        existing_links = data.get("existing_attachment_links", [])
+        removed_links = data.get("removed_attachment_links", [])
+        attachments = data.get("attachments", [])
+        existing_count = (
+            len(existing_links) - len(removed_links)
+            if isinstance(existing_links, list)
+            and isinstance(removed_links, list)
+            else 0
+        )
+        new_count = len(attachments) if isinstance(attachments, list) else 0
+        return submitted_attachment_keyboard(
+            existing_count=existing_count,
+            new_count=new_count,
+        )
+    attachments = data.get("attachments", [])
+    return attachment_keyboard(
+        has_attachments=isinstance(attachments, list) and bool(attachments)
+    )
+
+
 async def _show_review(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     if data.get("editing"):
         await state.update_data(editing=False)
     await state.set_state(RequestStates.review)
+    if data.get("submitted_edit"):
+        await message.answer(
+            _submitted_edit_preview(data),
+            reply_markup=submitted_edit_keyboard(),
+        )
+        return
     await message.answer(
         format_request_summary(data),
         reply_markup=review_keyboard(),
@@ -109,27 +209,189 @@ async def _continue_after_edit(
     await message.answer(prompt, reply_markup=reply_markup)
 
 
-@router.message(CommandStart())
-async def start_request(message: Message, state: FSMContext) -> None:
+async def _begin_request_flow(message: Message, state: FSMContext) -> None:
     await state.clear()
     await state.set_state(RequestStates.name)
     await message.answer(
         "Здравствуйте! Я помогу оформить вашу заявку.\n"
         "Ваши ответы, контактные данные и отправленные файлы будут "
-        "использованы для её "
-        "обработки и связи с вами. Вы можете остановить заполнение "
-        "командой /cancel.\n\n"
+        "использованы для её обработки и связи с вами. Вы можете остановить "
+        "заполнение командой /cancel.\n\n"
         "Как вас зовут?",
-        reply_markup=ReplyKeyboardRemove(),
+        reply_markup=main_menu_keyboard(),
+    )
+
+
+async def _send_user_menu(
+    message: Message,
+    state: FSMContext,
+    settings: Settings,
+    *,
+    user_id: int | None = None,
+) -> None:
+    data = await state.get_data()
+    active_draft = (
+        await state.get_state() is not None
+        and not data.get("submitted_edit")
+    )
+    await message.answer(
+        "Выберите действие:",
+        reply_markup=user_menu_keyboard(
+            is_owner=(
+                user_id == settings.owner_telegram_id
+                if user_id is not None
+                else _is_owner(message, settings)
+            ),
+            has_draft=active_draft,
+        ),
+    )
+
+
+@router.message(CommandStart())
+async def start_request(
+    message: Message,
+    state: FSMContext,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    if _is_owner(message, settings):
+        await message.answer(
+            "Здравствуйте! Откройте меню, чтобы посмотреть свои заявки "
+            "или перейти в панель администратора.",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+
+    if await state.get_state() is not None:
+        await message.answer(
+            "Вы уже начали работу с заявкой. Ваш текущий шаг сохранён.",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+    if submission_service is None or message.from_user is None:
+        await message.answer(
+            "Не удалось проверить ваши заявки. Попробуйте ещё раз позже."
+        )
+        return
+    try:
+        requests = await submission_service.list_user_requests(
+            message.from_user.id
+        )
+    except GoogleIntegrationError as error:
+        logger.warning(
+            "Could not check requests on /start (%s).",
+            type(error).__name__,
+        )
+        await message.answer(
+            "Не удалось проверить ваши заявки. Попробуйте ещё раз позже."
+        )
+        return
+    if requests:
+        await message.answer(
+            "С возвращением! Нажмите «Меню», чтобы посмотреть или "
+            "отредактировать свои заявки.",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+    try:
+        has_pending = await submission_service.has_pending_request(
+            message.from_user.id
+        )
+    except (RequestStoreError, sqlite3.Error) as error:
+        logger.warning(
+            "Could not check pending requests on /start (%s).",
+            type(error).__name__,
+        )
+        await message.answer(
+            "Не удалось проверить состояние предыдущей заявки. "
+            "Попробуйте ещё раз позже."
+        )
+        return
+    if has_pending:
+        await message.answer(
+            "Ваша заявка ещё синхронизируется с Google. Не отправляйте её "
+            "повторно; откройте «Меню» и проверьте позже.",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+    await _begin_request_flow(message, state)
+
+
+@router.message(F.text == REQUEST_MENU_LABEL)
+async def begin_request(
+    message: Message,
+    state: FSMContext,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    if await state.get_state() is not None:
+        await message.answer(
+            "Сначала завершите или отмените текущий черновик."
+        )
+        return
+    if submission_service is not None and message.from_user is not None:
+        try:
+            has_pending = await submission_service.has_pending_request(
+                message.from_user.id
+            )
+        except (RequestStoreError, sqlite3.Error) as error:
+            logger.warning(
+                "Could not check pending requests before new request (%s).",
+                type(error).__name__,
+            )
+            await message.answer(
+                "Не удалось проверить предыдущую заявку. Попробуйте позже."
+            )
+            return
+        if has_pending:
+            await message.answer(
+                "Ваша заявка ещё синхронизируется. Не создавайте дубликат."
+            )
+            return
+    await _begin_request_flow(message, state)
+
+
+@router.message(F.text == MENU_LABEL)
+async def open_user_menu(
+    message: Message,
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    await _send_user_menu(message, state, settings)
+
+
+@router.message(F.text == ADMIN_MENU_LABEL)
+@router.message(Command("admin"))
+async def open_admin_panel(
+    message: Message,
+    settings: Settings,
+) -> None:
+    if (
+        message.from_user is None
+        or message.from_user.id != settings.owner_telegram_id
+    ):
+        await message.answer("Панель доступна только владельцу бота.")
+        return
+    await message.answer(
+        "Панель владельца. Здесь можно посмотреть последние заявки "
+        "и изменить их статусы.",
+        reply_markup=admin_panel_keyboard(),
     )
 
 
 @router.message(Command("cancel"))
-async def cancel_request(message: Message, state: FSMContext) -> None:
+async def cancel_request(
+    message: Message,
+    state: FSMContext,
+    settings: Settings,
+) -> None:
     await state.clear()
     await message.answer(
-        "Заполнение заявки отменено. Чтобы начать заново, отправьте /start.",
-        reply_markup=ReplyKeyboardRemove(),
+        (
+            "Действие отменено. Нажмите «Меню», чтобы открыть панель."
+            if _is_owner(message, settings)
+            else "Заполнение заявки отменено. Нажмите «Меню» для продолжения."
+        ),
+        reply_markup=main_menu_keyboard(),
     )
 
 
@@ -215,12 +477,22 @@ async def handle_contact_method(message: Message, state: FSMContext) -> None:
         return
 
     if value == "Телефон":
+        data = await state.get_data()
+        identity = (
+            {}
+            if data.get("submitted_edit")
+            else {
+                "telegram_username": None,
+                "telegram_id": (
+                    message.from_user.id if message.from_user else None
+                ),
+            }
+        )
         await state.update_data(
             contact_method="phone",
             phone=None,
             email=None,
-            telegram_username=None,
-            telegram_id=message.from_user.id if message.from_user else None,
+            **identity,
         )
         await state.set_state(RequestStates.phone)
         await message.answer(
@@ -230,12 +502,22 @@ async def handle_contact_method(message: Message, state: FSMContext) -> None:
         return
 
     if value == "Email":
+        data = await state.get_data()
+        identity = (
+            {}
+            if data.get("submitted_edit")
+            else {
+                "telegram_username": None,
+                "telegram_id": (
+                    message.from_user.id if message.from_user else None
+                ),
+            }
+        )
         await state.update_data(
             contact_method="email",
             phone=None,
             email=None,
-            telegram_username=None,
-            telegram_id=message.from_user.id if message.from_user else None,
+            **identity,
         )
         await state.set_state(RequestStates.email)
         await message.answer("Укажите ваш email.")
@@ -285,12 +567,15 @@ async def handle_telegram_fallback(message: Message, state: FSMContext) -> None:
 
     value = message.text or ""
     if value == "Использовать телефон":
-        await state.update_data(
-            contact_method="phone",
-            phone=None,
-            email=None,
-            telegram_username=None,
-        )
+        data = await state.get_data()
+        updates = {
+            "contact_method": "phone",
+            "phone": None,
+            "email": None,
+        }
+        if not data.get("submitted_edit"):
+            updates["telegram_username"] = None
+        await state.update_data(**updates)
         await state.set_state(RequestStates.phone)
         await message.answer(
             "Укажите номер телефона текстом или поделитесь контактом.",
@@ -298,12 +583,15 @@ async def handle_telegram_fallback(message: Message, state: FSMContext) -> None:
         )
         return
     if value == "Использовать email":
-        await state.update_data(
-            contact_method="email",
-            phone=None,
-            email=None,
-            telegram_username=None,
-        )
+        data = await state.get_data()
+        updates = {
+            "contact_method": "email",
+            "phone": None,
+            "email": None,
+        }
+        if not data.get("submitted_edit"):
+            updates["telegram_username"] = None
+        await state.update_data(**updates)
         await state.set_state(RequestStates.email)
         await message.answer("Укажите ваш email.")
         return
@@ -369,13 +657,21 @@ async def handle_edit_field(message: Message, state: FSMContext) -> None:
 
     await state.update_data(editing=True)
     if target == RequestStates.contact_method:
-        await state.update_data(
-            contact_method=None,
-            phone=None,
-            email=None,
-            telegram_username=None,
-            telegram_id=message.from_user.id if message.from_user else None,
-        )
+        data = await state.get_data()
+        if data.get("submitted_edit"):
+            await state.update_data(
+                contact_method=None,
+                phone=None,
+                email=None,
+            )
+        else:
+            await state.update_data(
+                contact_method=None,
+                phone=None,
+                email=None,
+                telegram_username=None,
+                telegram_id=message.from_user.id if message.from_user else None,
+            )
         await state.set_state(target)
         await message.answer(
             "Выберите новый способ связи.",
@@ -386,6 +682,28 @@ async def handle_edit_field(message: Message, state: FSMContext) -> None:
     await state.set_state(target)
     if target == RequestStates.attachments:
         data = await state.get_data()
+        if data.get("submitted_edit"):
+            existing_links = data.get("existing_attachment_links", [])
+            removed_links = data.get("removed_attachment_links", [])
+            new_attachments = data.get("attachments", [])
+            active_count = (
+                len(existing_links) - len(removed_links)
+                if isinstance(existing_links, list)
+                and isinstance(removed_links, list)
+                else 0
+            )
+            new_count = (
+                len(new_attachments) if isinstance(new_attachments, list) else 0
+            )
+            await message.answer(
+                "Добавляйте файлы или удалите вложение из списка. "
+                "Изменения вступят в силу после сохранения.",
+                reply_markup=submitted_attachment_keyboard(
+                    existing_count=active_count,
+                    new_count=new_count,
+                ),
+            )
+            return
         await message.answer(
             "Пришлите дополнительные фотографии или документы, удалите "
             "последний файл либо нажмите «Готово».",
@@ -417,34 +735,47 @@ async def handle_attachment(
     state: FSMContext,
     settings: Settings,
 ) -> None:
+    data = await state.get_data()
     try:
         attachment = validate_attachment(
             message,
             max_file_size_mb=settings.max_file_size_mb,
         )
-        data = await state.get_data()
         attachments = data.get("attachments", [])
         if not isinstance(attachments, list):
             raise RuntimeError("Attachment state contains invalid data.")
+        active_existing_count = 0
+        if data.get("submitted_edit"):
+            existing_links = data.get("existing_attachment_links", [])
+            removed_links = data.get("removed_attachment_links", [])
+            if not isinstance(existing_links, list) or not isinstance(
+                removed_links,
+                list,
+            ):
+                raise RuntimeError("Submitted attachment state is invalid.")
+            active_existing_count = len(
+                [link for link in existing_links if link not in removed_links]
+            )
         updated_attachments = append_attachment(
             attachments,
             attachment,
-            max_files=settings.max_files,
+            max_files=settings.max_files - active_existing_count,
         )
     except AttachmentValidationError as error:
         await message.answer(
             str(error),
-            reply_markup=attachment_keyboard(
-                has_attachments=bool((await state.get_data()).get("attachments"))
-            ),
+            reply_markup=_attachment_keyboard(data),
         )
         return
 
     await state.update_data(attachments=updated_attachments)
+    total_count = active_existing_count + len(updated_attachments)
     await message.answer(
-        f"Файл принят ({len(updated_attachments)}/{settings.max_files}). "
+        f"Файл принят ({total_count}/{settings.max_files}). "
         "Можно отправить ещё один файл или нажать «Готово».",
-        reply_markup=attachment_keyboard(has_attachments=True),
+        reply_markup=_attachment_keyboard(
+            {**data, "attachments": updated_attachments}
+        ),
     )
 
 
@@ -453,6 +784,62 @@ async def handle_attachment_action(message: Message, state: FSMContext) -> None:
     value = message.text or ""
     data = await state.get_data()
     attachments = data.get("attachments", [])
+
+    if data.get("submitted_edit"):
+        existing_links = data.get("existing_attachment_links", [])
+        removed_links = data.get("removed_attachment_links", [])
+        if not isinstance(attachments, list) or not isinstance(
+            existing_links,
+            list,
+        ) or not isinstance(removed_links, list):
+            raise RuntimeError("Submitted attachment state is invalid.")
+        active_links = [
+            link for link in existing_links if link not in removed_links
+        ]
+        if value == "Готово":
+            await _show_review(message, state)
+            return
+        if value.startswith("Удалить существующее вложение "):
+            number = value.removeprefix("Удалить существующее вложение ")
+            if not number.isdigit() or not 1 <= int(number) <= len(active_links):
+                await message.answer(
+                    "Это вложение уже недоступно для удаления.",
+                    reply_markup=_attachment_keyboard(data),
+                )
+                return
+            link = active_links[int(number) - 1]
+            await state.update_data(
+                removed_attachment_links=[*removed_links, link]
+            )
+            updated_data = await state.get_data()
+            await message.answer(
+                "Вложение будет удалено из заявки и перемещено в корзину "
+                "Google Drive после сохранения.",
+                reply_markup=_attachment_keyboard(updated_data),
+            )
+            return
+        if value == "Удалить последний добавленный файл":
+            if not attachments:
+                await message.answer(
+                    "Нет новых файлов, которые можно удалить.",
+                    reply_markup=_attachment_keyboard(data),
+                )
+                return
+            updated_attachments = attachments[:-1]
+            await state.update_data(attachments=updated_attachments)
+            await message.answer(
+                "Последний добавленный файл удалён из изменений.",
+                reply_markup=_attachment_keyboard(
+                    {**data, "attachments": updated_attachments}
+                ),
+            )
+            return
+        await message.answer(
+            "Прикрепите файл, выберите вложение для удаления или нажмите "
+            "«Готово».",
+            reply_markup=_attachment_keyboard(data),
+        )
+        return
 
     if value == ATTACHMENT_OPTIONS[0]:
         if not attachments:
@@ -483,9 +870,131 @@ async def handle_attachment_action(message: Message, state: FSMContext) -> None:
 async def handle_review(
     message: Message,
     state: FSMContext,
+    settings: Settings,
     submission_service: RequestSubmissionService | None = None,
 ) -> None:
     value = message.text or ""
+    data = await state.get_data()
+    if data.get("submitted_edit"):
+        if value == "Изменить данные":
+            await state.set_state(RequestStates.edit_field)
+            await message.answer(
+                "Какое поле заявки хотите изменить?",
+                reply_markup=edit_keyboard(),
+            )
+            return
+        if value == "Отменить редактирование":
+            await state.clear()
+            await message.answer(
+                "Редактирование отменено. Заявка не изменена.",
+                reply_markup=main_menu_keyboard(),
+            )
+            return
+        if value == "Сохранить изменения":
+            if submission_service is None or message.from_user is None:
+                await message.answer(
+                    "Сохранение изменений не настроено. Заявка не изменена.",
+                    reply_markup=submitted_edit_keyboard(),
+                )
+                return
+            request_id = data.get("request_id")
+            attachments = data.get("attachments", [])
+            removed_links = data.get("removed_attachment_links", [])
+            if (
+                not isinstance(request_id, str)
+                or not request_id
+                or not isinstance(attachments, list)
+                or not isinstance(removed_links, list)
+            ):
+                raise RuntimeError("Submitted request edit data is incomplete.")
+            values = {
+                field: str(data.get(field) or "")
+                for field in (
+                    "name",
+                    "task_description",
+                    "budget",
+                    "deadline",
+                    "contact_method",
+                    "phone",
+                    "email",
+                    "telegram_username",
+                )
+            }
+            try:
+                result = await submission_service.update_user_request(
+                    request_id,
+                    message.from_user.id,
+                    values,
+                    attachments,
+                    removed_links,
+                    message.bot,
+                )
+            except RequestEditExpiredError:
+                await state.clear()
+                await message.answer(
+                    "Срок редактирования истёк: заявку можно менять только "
+                    "в течение 48 часов после отправки.",
+                    reply_markup=main_menu_keyboard(),
+                )
+                return
+            except RequestEditNotAllowedError:
+                await state.clear()
+                await message.answer(
+                    "Эта заявка недоступна для редактирования.",
+                    reply_markup=main_menu_keyboard(),
+                )
+                return
+            except AttachmentValidationError as error:
+                await message.answer(
+                    f"Изменения не сохранены: {error}",
+                    reply_markup=submitted_edit_keyboard(),
+                )
+                return
+            except GoogleIntegrationError as error:
+                logger.warning(
+                    "Could not save edited request %s (%s).",
+                    request_id,
+                    type(error).__name__,
+                )
+                await message.answer(
+                    "Не удалось подтвердить сохранение изменений. "
+                    "Если добавлялись вложения, они могли загрузиться в Drive, "
+                    "но не попасть в заявку. Проверьте заявку или попробуйте "
+                    "снова.",
+                    reply_markup=submitted_edit_keyboard(),
+                )
+                return
+            except ValueError as error:
+                await message.answer(
+                    f"Изменения не сохранены: {error}",
+                    reply_markup=submitted_edit_keyboard(),
+                )
+                return
+
+            await state.clear()
+            if not result.changed:
+                response = "Изменений нет. Заявка не обновлялась."
+            elif not result.owner_notified:
+                response = (
+                    "Изменения сохранены, но уведомление владельцу не "
+                    "доставлено. Свяжитесь с владельцем бота."
+                )
+            else:
+                response = "Изменения сохранены. Владелец уведомлён."
+            if result.attachment_cleanup_failures:
+                response += (
+                    "\nНекоторые удалённые вложения убраны из заявки, но не "
+                    "удалось переместить их в корзину Google Drive."
+                )
+            await message.answer(response, reply_markup=main_menu_keyboard())
+            return
+        await message.answer(
+            "Выберите, сохранить изменения, продолжить редактирование "
+            "или отменить его.",
+            reply_markup=submitted_edit_keyboard(),
+        )
+        return
+
     if value == "Изменить данные":
         await state.set_state(RequestStates.edit_field)
         await message.answer(
@@ -494,7 +1003,7 @@ async def handle_review(
         )
         return
     if value == "Отменить заявку":
-        await cancel_request(message, state)
+        await cancel_request(message, state, settings)
         return
     if value == "Отправить заявку":
         if submission_service is None:
@@ -566,7 +1075,10 @@ async def handle_review(
             )
         else:
             response = f"Заявка {request_id} сохранена. Спасибо!"
-        await message.answer(response, reply_markup=ReplyKeyboardRemove())
+        await message.answer(
+            response,
+            reply_markup=main_menu_keyboard(),
+        )
         await state.clear()
         return
     if value not in REVIEW_OPTIONS:
@@ -574,6 +1086,13 @@ async def handle_review(
             "Проверьте заявку и выберите действие кнопкой ниже.",
             reply_markup=review_keyboard(),
         )
+
+
+def _is_owner(message: Message, settings: Settings) -> bool:
+    return (
+        message.from_user is not None
+        and message.from_user.id == settings.owner_telegram_id
+    )
 
 
 @router.callback_query(F.data.startswith("s:"))
@@ -636,6 +1155,313 @@ async def handle_request_status_callback(
             "не отправлено.",
             show_alert=True,
         )
+
+
+@router.callback_query(F.data.startswith("user:"))
+async def handle_user_menu_callback(
+    callback: CallbackQuery,
+    state: FSMContext,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    message = callback.message
+    if not isinstance(message, Message):
+        await callback.answer(
+            "Не удалось открыть это меню.",
+            show_alert=True,
+        )
+        return
+    parts = (callback.data or "").split(":", maxsplit=2)
+    if parts == ["user", "menu"]:
+        await _send_user_menu(
+            message,
+            state,
+            settings,
+            user_id=callback.from_user.id,
+        )
+        await callback.answer()
+        return
+    if parts == ["user", "draft"]:
+        data = await state.get_data()
+        if await state.get_state() is None or data.get("submitted_edit"):
+            await callback.answer("Незавершённой заявки нет.", show_alert=True)
+            return
+        await _show_review(message, state)
+        await callback.answer()
+        return
+    if parts == ["user", "new"]:
+        if submission_service is None:
+            await callback.answer(
+                "Создание заявки не настроено.",
+                show_alert=True,
+            )
+            return
+        if await state.get_state() is not None:
+            await callback.answer(
+                "Сначала завершите или отмените текущее редактирование/черновик.",
+                show_alert=True,
+            )
+            return
+        try:
+            has_pending = await submission_service.has_pending_request(
+                callback.from_user.id
+            )
+        except (RequestStoreError, sqlite3.Error) as error:
+            logger.warning(
+                "Could not check pending requests (%s).",
+                type(error).__name__,
+            )
+            await callback.answer(
+                "Не удалось проверить предыдущую заявку.",
+                show_alert=True,
+            )
+            return
+        if has_pending:
+            await callback.answer(
+                "Заявка ещё синхронизируется. Не создавайте дубликат.",
+                show_alert=True,
+            )
+            return
+        await _begin_request_flow(message, state)
+        await callback.answer()
+        return
+    if submission_service is None:
+        await callback.answer(
+            "Управление заявками не настроено.",
+            show_alert=True,
+        )
+        return
+    try:
+        requests = await submission_service.list_user_requests(
+            callback.from_user.id
+        )
+    except GoogleIntegrationError as error:
+        logger.warning(
+            "Could not load user requests (%s).",
+            type(error).__name__,
+        )
+        await callback.answer(
+            "Не удалось загрузить ваши заявки из Google Sheets.",
+            show_alert=True,
+        )
+        return
+
+    if parts == ["user", "requests"]:
+        if not requests:
+            try:
+                has_pending = await submission_service.has_pending_request(
+                    callback.from_user.id
+                )
+            except (RequestStoreError, sqlite3.Error) as error:
+                logger.warning(
+                    "Could not check pending requests (%s).",
+                    type(error).__name__,
+                )
+                await callback.answer(
+                    "Не удалось проверить предыдущую заявку.",
+                    show_alert=True,
+                )
+                return
+            if has_pending:
+                await message.answer(
+                    "Заявка ещё синхронизируется с Google и появится в списке "
+                    "после завершения. Отправлять её повторно не нужно."
+                )
+            else:
+                await message.answer("У вас пока нет отправленных заявок.")
+        else:
+            await message.answer(
+                "Ваши последние заявки. Нажмите на заявку, чтобы посмотреть "
+                "статус и подробности.",
+                reply_markup=user_requests_keyboard(requests, for_edit=False),
+            )
+        await callback.answer()
+        return
+    if parts == ["user", "edit"]:
+        editable = [request for request in requests if _is_request_editable(request)]
+        if not editable:
+            await message.answer(
+                "Нет заявок, доступных для редактирования. Изменения можно "
+                "вносить в течение 48 часов после отправки."
+            )
+        else:
+            await message.answer(
+                "Выберите заявку для редактирования:",
+                reply_markup=user_requests_keyboard(editable, for_edit=True),
+            )
+        await callback.answer()
+        return
+
+    if len(parts) != 3 or parts[1] not in {"request", "edit"} or not parts[2]:
+        await callback.answer("Неизвестный пункт меню.", show_alert=True)
+        return
+    request = next(
+        (item for item in requests if item.request_id == parts[2]),
+        None,
+    )
+    if request is None:
+        await callback.answer(
+            "Заявка не найдена или недоступна.",
+            show_alert=True,
+        )
+        return
+    can_edit = _is_request_editable(request)
+    if parts[1] == "request":
+        await message.answer(
+            format_request_details(request),
+            reply_markup=user_request_keyboard(
+                request.request_id,
+                can_edit=can_edit,
+            ),
+        )
+        await callback.answer()
+        return
+
+    current_data = await state.get_data()
+    if await state.get_state() is not None and not current_data.get(
+        "submitted_edit"
+    ):
+        await callback.answer(
+            "Сначала завершите или отмените текущий черновик.",
+            show_alert=True,
+        )
+        return
+    if not can_edit:
+        await callback.answer(
+            "Срок редактирования истёк: доступны только первые 48 часов.",
+            show_alert=True,
+        )
+        return
+    original = {
+        "request_id": request.request_id,
+        "created_at": request.created_at,
+        "status": request.status,
+        "telegram_id": request.telegram_id,
+        "telegram_username": request.telegram_username,
+    }
+    await state.clear()
+    await state.update_data(
+        submitted_edit=True,
+        editing=False,
+        request_id=request.request_id,
+        original_request=original,
+        name=request.name,
+        task_description=request.task_description,
+        budget=request.budget,
+        deadline=request.deadline,
+        contact_method=request.contact_method,
+        phone=request.phone,
+        email=request.email,
+        telegram_id=callback.from_user.id,
+        telegram_username=request.telegram_username,
+        existing_attachment_links=request.attachment_links.splitlines(),
+        removed_attachment_links=[],
+        attachments=[],
+    )
+    await state.set_state(RequestStates.review)
+    edit_data = await state.get_data()
+    await message.answer(
+        _submitted_edit_preview(edit_data),
+        reply_markup=submitted_edit_keyboard(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin:"))
+async def handle_admin_panel_callback(
+    callback: CallbackQuery,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    if callback.from_user.id != settings.owner_telegram_id:
+        await callback.answer(
+            "Панель доступна только владельцу бота.",
+            show_alert=True,
+        )
+        return
+    if submission_service is None:
+        await callback.answer(
+            "Панель заявок не настроена.",
+            show_alert=True,
+        )
+        return
+
+    message = callback.message
+    if not isinstance(message, Message):
+        await callback.answer(
+            "Не удалось открыть панель из этого сообщения.",
+            show_alert=True,
+        )
+        return
+
+    parts = (callback.data or "").split(":", maxsplit=2)
+    if parts == ["admin", "menu"]:
+        await message.answer(
+            "Панель владельца.",
+            reply_markup=admin_panel_keyboard(),
+        )
+        await callback.answer()
+        return
+
+    if parts == ["admin", "list"]:
+        try:
+            requests = await submission_service.list_recent_requests(limit=10)
+        except GoogleIntegrationError as error:
+            logger.warning(
+                "Could not load admin request list (%s).",
+                type(error).__name__,
+            )
+            await callback.answer(
+                "Не удалось загрузить заявки из Google Sheets.",
+                show_alert=True,
+            )
+            return
+        if not requests:
+            await message.answer(
+                "В таблице пока нет заявок.",
+                reply_markup=admin_panel_keyboard(),
+            )
+        else:
+            await message.answer(
+                "Последние заявки (сначала новые). Нажмите на заявку, "
+                "чтобы посмотреть подробности и изменить статус.",
+                reply_markup=admin_requests_keyboard(requests),
+            )
+        await callback.answer()
+        return
+
+    if len(parts) == 3 and parts[:2] == ["admin", "request"] and parts[2]:
+        request_id = parts[2]
+        try:
+            requests = await submission_service.list_recent_requests(limit=10)
+        except GoogleIntegrationError as error:
+            logger.warning(
+                "Could not load admin request details (%s).",
+                type(error).__name__,
+            )
+            await callback.answer(
+                "Не удалось загрузить заявку из Google Sheets.",
+                show_alert=True,
+            )
+            return
+        request = next(
+            (item for item in requests if item.request_id == request_id),
+            None,
+        )
+        if request is None:
+            await callback.answer(
+                "Заявка не найдена в списке последних 10.",
+                show_alert=True,
+            )
+            return
+        await message.answer(
+            format_request_details(request),
+            reply_markup=admin_request_keyboard(request_id),
+        )
+        await callback.answer()
+        return
+
+    await callback.answer("Неизвестная команда панели.", show_alert=True)
 
 
 def get_request_router() -> Router:

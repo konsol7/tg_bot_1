@@ -23,7 +23,13 @@ from tg_request_bot.bot.handlers.request import (
     handle_review,
     handle_task_description,
     handle_telegram_fallback,
+    begin_request,
+    open_user_menu,
     start_request,
+)
+from tg_request_bot.bot.keyboards.main_menu import (
+    MENU_LABEL,
+    REQUEST_MENU_LABEL,
 )
 from tg_request_bot.bot.states.request import RequestStates
 from tg_request_bot.services.request_flow import (
@@ -90,13 +96,155 @@ def message(
 
 
 async def fill_to_contact(state: FSMContext, *, username: str | None = "client"):
-    await start_request(message("/start", username=username), state)
+    test_settings = Settings(
+        bot_token="123456:example-token",
+        owner_telegram_id=123456,
+        google_sheet_id="sheet-id",
+        google_service_account_file=Path("credentials/service-account.json"),
+        database_path=Path("data/requests.sqlite3"),
+        max_files=5,
+        max_file_size_mb=20,
+        log_level="INFO",
+    )
+    await start_request(
+        message("/start", username=username),
+        state,
+        test_settings,
+    )
+    await begin_request(message(REQUEST_MENU_LABEL, username=username), state)
     await handle_name(message("Анна", username=username), state)
     await handle_task_description(
         message("Нужен сайт для небольшой компании", username=username), state
     )
     await handle_budget(message("10 000–50 000 рублей", username=username), state)
     await handle_deadline(message("До недели", username=username), state)
+
+
+@pytest.mark.asyncio
+async def test_first_start_begins_request_form(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    response = message("/start")
+    submission_service = SimpleNamespace(
+        list_user_requests=AsyncMock(return_value=[]),
+        has_pending_request=AsyncMock(return_value=False),
+    )
+
+    await start_request(response, state, settings, submission_service)
+
+    assert await state.get_state() == RequestStates.name.state
+    keyboard = response.answer.await_args.kwargs["reply_markup"]
+    assert [
+        button.text
+        for row in keyboard.keyboard
+        for button in row
+    ] == [MENU_LABEL]
+
+
+@pytest.mark.asyncio
+async def test_returning_user_gets_menu_without_losing_state(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    response = message("/start")
+    submission_service = SimpleNamespace(
+        list_user_requests=AsyncMock(return_value=[object()])
+    )
+
+    await start_request(response, state, settings, submission_service)
+
+    assert await state.get_state() is None
+    assert "С возвращением" in response.answer.await_args.args[0]
+    assert [
+        button.text
+        for row in response.answer.await_args.kwargs["reply_markup"].keyboard
+        for button in row
+    ] == [MENU_LABEL]
+
+
+@pytest.mark.asyncio
+async def test_start_does_not_duplicate_a_request_waiting_for_sync(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    response = message("/start")
+    submission_service = SimpleNamespace(
+        list_user_requests=AsyncMock(return_value=[]),
+        has_pending_request=AsyncMock(return_value=True),
+    )
+
+    await start_request(response, state, settings, submission_service)
+
+    assert await state.get_state() is None
+    assert "синхронизируется" in response.answer.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_owner_start_menu_includes_admin_button(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    response = message("/start", user_id=settings.owner_telegram_id)
+
+    await start_request(response, state, settings)
+
+    keyboard = response.answer.await_args.kwargs["reply_markup"]
+    assert [
+        button.text
+        for row in keyboard.keyboard
+        for button in row
+    ] == [MENU_LABEL]
+
+
+@pytest.mark.asyncio
+async def test_user_menu_preserves_draft_and_hides_admin_from_clients(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    await state.set_state(RequestStates.name)
+    await state.update_data(name="Анна")
+    response = message(MENU_LABEL, user_id=10)
+
+    await open_user_menu(response, state, settings)
+
+    assert await state.get_state() == RequestStates.name.state
+    keyboard = response.answer.await_args.kwargs["reply_markup"]
+    callback_data = [
+        button.callback_data
+        for row in keyboard.inline_keyboard
+        for button in row
+    ]
+    assert "user:draft" in callback_data
+    assert "admin:menu" not in callback_data
+
+
+@pytest.mark.asyncio
+async def test_owner_user_menu_includes_admin_panel(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    response = message(MENU_LABEL, user_id=settings.owner_telegram_id)
+
+    await open_user_menu(response, state, settings)
+
+    keyboard = response.answer.await_args.kwargs["reply_markup"]
+    callback_data = [
+        button.callback_data
+        for row in keyboard.inline_keyboard
+        for button in row
+    ]
+    assert "admin:menu" in callback_data
+
+
+@pytest.mark.asyncio
+async def test_request_menu_button_starts_form(state: FSMContext) -> None:
+    response = message(REQUEST_MENU_LABEL)
+
+    await begin_request(response, state)
+
+    assert await state.get_state() == RequestStates.name.state
+    assert "Как вас зовут?" in response.answer.await_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -121,7 +269,7 @@ async def test_happy_path_collects_request_and_shows_review(state: FSMContext) -
 
 @pytest.mark.asyncio
 async def test_invalid_name_does_not_advance_the_dialog(state: FSMContext) -> None:
-    await start_request(message("/start"), state)
+    await begin_request(message(REQUEST_MENU_LABEL), state)
     invalid = message("  ")
 
     await handle_name(invalid, state)
@@ -176,11 +324,14 @@ async def test_missing_telegram_username_offers_contact_and_checks_owner(
 
 
 @pytest.mark.asyncio
-async def test_editing_budget_returns_to_review(state: FSMContext) -> None:
+async def test_editing_budget_returns_to_review(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
     await fill_to_contact(state)
     await handle_contact_method(message("Telegram"), state)
     await handle_attachment_action(message("Пропустить вложения"), state)
-    await handle_review(message("Изменить данные"), state)
+    await handle_review(message("Изменить данные"), state, settings)
     await handle_edit_field(message("Бюджет"), state)
 
     await handle_budget(message("Более 50 000 рублей"), state)
@@ -194,11 +345,12 @@ async def test_editing_budget_returns_to_review(state: FSMContext) -> None:
 @pytest.mark.asyncio
 async def test_editing_contact_without_username_keeps_telegram_and_contact(
     state: FSMContext,
+    settings: Settings,
 ) -> None:
     await fill_to_contact(state)
     await handle_contact_method(message("Telegram"), state)
     await handle_attachment_action(message("Пропустить вложения"), state)
-    await handle_review(message("Изменить данные"), state)
+    await handle_review(message("Изменить данные"), state, settings)
     await handle_edit_field(message("Способ связи"), state)
     await handle_contact_method(message("Telegram", username=None), state)
 
@@ -364,7 +516,7 @@ async def test_attachments_can_be_edited_from_the_review(
     await handle_contact_method(message("Telegram"), state)
     await handle_attachment(document_message(), state, settings)
     await handle_attachment_action(message("Готово"), state)
-    await handle_review(message("Изменить данные"), state)
+    await handle_review(message("Изменить данные"), state, settings)
     await handle_edit_field(message("Вложения"), state)
 
     await handle_attachment_action(message("Удалить последний файл"), state)
@@ -427,13 +579,16 @@ def test_photo_uses_largest_telegram_size() -> None:
 
 
 @pytest.mark.asyncio
-async def test_confirm_does_not_claim_request_was_saved(state: FSMContext) -> None:
+async def test_confirm_does_not_claim_request_was_saved(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
     await fill_to_contact(state)
     await handle_contact_method(message("Telegram"), state)
     await handle_attachment_action(message("Пропустить вложения"), state)
     response = message("Отправить заявку")
 
-    await handle_review(response, state)
+    await handle_review(response, state, settings)
 
     assert await state.get_state() == RequestStates.review.state
     answer = response.answer.await_args.args[0].lower()
@@ -442,7 +597,10 @@ async def test_confirm_does_not_claim_request_was_saved(state: FSMContext) -> No
 
 
 @pytest.mark.asyncio
-async def test_confirm_submits_request_and_clears_state(state: FSMContext) -> None:
+async def test_confirm_submits_request_and_clears_state(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
     await fill_to_contact(state)
     await handle_contact_method(message("Telegram"), state)
     await handle_attachment_action(message("Пропустить вложения"), state)
@@ -451,7 +609,12 @@ async def test_confirm_submits_request_and_clears_state(state: FSMContext) -> No
     )
     response = message("Отправить заявку", bot=object())
 
-    await handle_review(response, state, submission_service)
+    await handle_review(
+        response,
+        state,
+        settings,
+        submission_service,
+    )
 
     submitted_id, payload, _ = submission_service.submit.await_args.args
     assert submitted_id == payload["request_id"]
@@ -459,11 +622,18 @@ async def test_confirm_submits_request_and_clears_state(state: FSMContext) -> No
     assert payload["attachments"] == []
     assert await state.get_state() is None
     assert "сохранена" in response.answer.await_args.args[0]
+    keyboard = response.answer.await_args.kwargs["reply_markup"]
+    assert [
+        button.text
+        for row in keyboard.keyboard
+        for button in row
+    ] == [MENU_LABEL]
 
 
 @pytest.mark.asyncio
 async def test_confirm_queued_request_tells_client_not_to_resubmit(
     state: FSMContext,
+    settings: Settings,
 ) -> None:
     await fill_to_contact(state)
     await handle_contact_method(message("Telegram"), state)
@@ -473,7 +643,12 @@ async def test_confirm_queued_request_tells_client_not_to_resubmit(
     )
     response = message("Отправить заявку", bot=object())
 
-    await handle_review(response, state, submission_service)
+    await handle_review(
+        response,
+        state,
+        settings,
+        submission_service,
+    )
 
     answer = response.answer.await_args.args[0].lower()
     assert "принята в очередь" in answer
@@ -482,14 +657,23 @@ async def test_confirm_queued_request_tells_client_not_to_resubmit(
 
 
 @pytest.mark.asyncio
-async def test_cancel_clears_the_request(state: FSMContext) -> None:
+async def test_cancel_clears_the_request(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
     await fill_to_contact(state)
     response = message("/cancel")
 
-    await cancel_request(response, state)
+    await cancel_request(response, state, settings)
 
     assert await state.get_state() is None
     assert await state.get_data() == {}
+    keyboard = response.answer.await_args.kwargs["reply_markup"]
+    assert [
+        button.text
+        for row in keyboard.keyboard
+        for button in row
+    ] == [MENU_LABEL]
 
 
 @pytest.mark.parametrize(

@@ -68,21 +68,30 @@ def validate_email(value: str) -> str | None:
 def format_request_summary(data: Mapping[str, object]) -> str:
     username = data.get("telegram_username")
     telegram_id = data.get("telegram_id")
-    contact_method = data.get("contact_method", "не указан")
+    contact_method = data.get("contact_method")
+    if not isinstance(contact_method, str) or not contact_method.strip():
+        contact_method = "не указан"
+
+    def display(field: str, fallback: str) -> str:
+        value = data.get(field)
+        return value.strip() if isinstance(value, str) and value.strip() else fallback
+
     contact_lines: list[str] = []
 
     if contact_method == "telegram":
         telegram = f"Telegram ID: {telegram_id or 'не указан'}"
-        if username:
-            telegram += f"\nTelegram username: @{str(username).lstrip('@')}"
+        if isinstance(username, str) and username:
+            telegram += f"\nTelegram username: @{username.lstrip('@')}"
         contact_lines.append(telegram)
     elif contact_method == "phone":
-        contact_lines.append(f"Телефон: {data.get('phone', 'не указан')}")
+        contact_lines.append(f"Телефон: {display('phone', 'не указан')}")
     elif contact_method == "email":
-        contact_lines.append(f"Email: {data.get('email', 'не указан')}")
+        contact_lines.append(f"Email: {display('email', 'не указан')}")
 
-    if contact_method == "telegram" and data.get("phone"):
-        contact_lines.append(f"Дополнительный телефон: {data['phone']}")
+    if contact_method == "telegram" and display("phone", ""):
+        contact_lines.append(
+            f"Дополнительный телефон: {display('phone', 'не указан')}"
+        )
 
     contact = "\n".join(contact_lines) or str(contact_method)
     attachment_items = data.get("attachments", [])
@@ -102,10 +111,10 @@ def format_request_summary(data: Mapping[str, object]) -> str:
     )
     return (
         "Проверьте заявку:\n\n"
-        f"Имя: {data.get('name', 'не указано')}\n"
-        f"Задача: {data.get('task_description', 'не указана')}\n"
-        f"Бюджет: {data.get('budget', 'не указан')}\n"
-        f"Желаемый срок: {data.get('deadline', 'не указан')}\n"
+        f"Имя: {display('name', 'не указано')}\n"
+        f"Задача: {display('task_description', 'не указана')}\n"
+        f"Бюджет: {display('budget', 'не указан')}\n"
+        f"Желаемый срок: {display('deadline', 'не указан')}\n"
         f"Связь:\n{contact}\n"
         f"Вложения:\n{attachments}"
     )

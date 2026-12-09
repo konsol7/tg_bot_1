@@ -78,6 +78,25 @@ def test_request_queue_marks_completed_requests_as_not_pending(
     repository.enqueue("request-2", {"name": "Клиент"})
 
 
+def test_pending_request_lookup_blocks_duplicate_user_submissions(
+    tmp_path: Path,
+) -> None:
+    repository = RequestRepository(tmp_path / "requests.sqlite3")
+    repository.initialize()
+    repository.enqueue(
+        "request-1",
+        {"name": "Клиент", "telegram_id": 42},
+    )
+    repository.schedule_retry("request-1", "TemporaryError")
+
+    assert repository.list_pending() == []
+    assert repository.has_pending_for_user(42) is True
+    assert repository.has_pending_for_user(99) is False
+
+    repository.mark_completed("request-1", [])
+    assert repository.has_pending_for_user(42) is False
+
+
 def test_repository_migrates_existing_stage5_queue(tmp_path: Path) -> None:
     database_path = tmp_path / "requests.sqlite3"
     with sqlite3.connect(database_path) as connection:

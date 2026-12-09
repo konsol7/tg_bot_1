@@ -37,6 +37,7 @@ async def _run() -> None:
         GoogleSheetsClient(sheets_service, settings.google_sheet_id),
         owner_telegram_id=settings.owner_telegram_id,
         max_file_size_mb=settings.max_file_size_mb,
+        max_files=settings.max_files,
     )
     bot = Bot(token=settings.bot_token)
     dispatcher = create_dispatcher(settings, submission_service)

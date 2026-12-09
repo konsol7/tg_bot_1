@@ -3,7 +3,7 @@ import logging
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Literal, Protocol
@@ -17,6 +17,12 @@ from tg_request_bot.services.attachments import (
     validate_file_content,
 )
 from tg_request_bot.services.notifications import format_owner_notification
+from tg_request_bot.services.request_admin import (
+    RequestEditExpiredError,
+    RequestEditNotAllowedError,
+    RequestSummary,
+    format_owner_edit_notification,
+)
 from tg_request_bot.services.request_status import (
     RequestStatus,
     build_owner_status_keyboard,
@@ -75,6 +81,20 @@ class SheetsClient(Protocol):
         status: RequestStatus,
     ) -> tuple[int, bool]: ...
 
+    def list_recent_requests(self, limit: int = 10) -> list[RequestSummary]: ...
+
+    def list_user_requests(self, telegram_id: int) -> list[RequestSummary]: ...
+
+    def update_user_request(
+        self,
+        request_id: str,
+        telegram_id: int,
+        values: Mapping[str, str],
+        attachment_links: Sequence[str],
+        *,
+        now: datetime | None = None,
+    ) -> tuple[RequestSummary, RequestSummary]: ...
+
 
 class DriveClient(Protocol):
     def ensure_request_folder(self, request_id: str) -> str: ...
@@ -87,6 +107,8 @@ class DriveClient(Protocol):
         content: bytes,
     ) -> str: ...
 
+    def trash_request_attachment(self, request_id: str, link: str) -> str: ...
+
 
 @dataclass(frozen=True, slots=True)
 class SubmissionResult:
@@ -98,6 +120,14 @@ class SubmissionResult:
 class StatusUpdateResult:
     changed: bool
     client_notified: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RequestEditResult:
+    changed: bool
+    owner_notified: bool
+    removed_attachment_names: tuple[str, ...]
+    attachment_cleanup_failures: tuple[str, ...]
 
 
 class SubmissionSyncError(RuntimeError):
@@ -113,6 +143,7 @@ class RequestSubmissionService:
         *,
         owner_telegram_id: int,
         max_file_size_mb: int,
+        max_files: int = 5,
         retry_interval_seconds: int = 30,
     ) -> None:
         self._repository = repository
@@ -120,6 +151,7 @@ class RequestSubmissionService:
         self._sheets = sheets
         self._owner_telegram_id = owner_telegram_id
         self._max_file_size = max_file_size_mb * 1024 * 1024
+        self._max_files = max_files
         self._retry_interval_seconds = retry_interval_seconds
         self._sync_lock = asyncio.Lock()
 
@@ -191,6 +223,197 @@ class RequestSubmissionService:
             )
             return StatusUpdateResult(changed=True, client_notified=False)
         return StatusUpdateResult(changed=True, client_notified=True)
+
+    async def list_recent_requests(
+        self,
+        limit: int = 10,
+    ) -> list[RequestSummary]:
+        return await asyncio.to_thread(
+            self._sheets.list_recent_requests,
+            limit,
+        )
+
+    async def list_user_requests(
+        self,
+        telegram_id: int,
+    ) -> list[RequestSummary]:
+        return await asyncio.to_thread(
+            self._sheets.list_user_requests,
+            telegram_id,
+        )
+
+    async def has_pending_request(self, telegram_id: int) -> bool:
+        return await asyncio.to_thread(
+            self._repository.has_pending_for_user,
+            telegram_id,
+        )
+
+    async def update_user_request(
+        self,
+        request_id: str,
+        telegram_id: int,
+        values: Mapping[str, str],
+        new_attachments: Sequence[AttachmentMetadata],
+        removed_attachment_links: Sequence[str],
+        bot: TelegramFileClient,
+    ) -> RequestEditResult:
+        user_requests = await self.list_user_requests(telegram_id)
+        before = next(
+            (item for item in user_requests if item.request_id == request_id),
+            None,
+        )
+        if before is None:
+            raise RequestEditNotAllowedError(
+                "The request is not available for editing."
+            )
+        current_time = datetime.now(timezone.utc)
+        if (
+            before.created_at_utc is None
+            or current_time < before.created_at_utc
+            or current_time - before.created_at_utc > timedelta(hours=48)
+        ):
+            raise RequestEditExpiredError(
+                "The request can no longer be edited."
+            )
+        existing_links = before.attachment_links.splitlines()
+        removed_links = list(dict.fromkeys(removed_attachment_links))
+        if any(link not in existing_links for link in removed_links):
+            raise RequestEditNotAllowedError(
+                "The attachment is not available for removal."
+            )
+        remaining_links = [
+            link for link in existing_links if link not in removed_links
+        ]
+        if len(remaining_links) + len(new_attachments) > self._max_files:
+            raise ValueError("The request exceeds the attachment limit.")
+
+        downloaded: list[tuple[AttachmentMetadata, bytes]] = []
+        for attachment in new_attachments:
+            content = await self._download_attachment(bot, attachment)
+            if len(content) > self._max_file_size:
+                raise AttachmentValidationError(
+                    "Файл после скачивания превысил допустимый размер."
+                )
+            if len(content) != attachment["file_size"]:
+                raise AttachmentValidationError(
+                    "Размер скачанного файла не совпал с размером при отправке."
+                )
+            validate_file_content(attachment["file_name"], content)
+            downloaded.append((attachment, content))
+
+        added_links: list[str] = []
+        if downloaded:
+            folder_id = await asyncio.to_thread(
+                self._drive.ensure_request_folder,
+                request_id,
+            )
+            for attachment, content in downloaded:
+                added_links.append(
+                    await asyncio.to_thread(
+                        self._drive.upload_attachment,
+                        request_id,
+                        folder_id,
+                        attachment,
+                        content,
+                    )
+                )
+
+        final_links = list(remaining_links)
+        added_attachment_names: list[str] = []
+        for (attachment, _), link in zip(downloaded, added_links):
+            if link in final_links:
+                continue
+            final_links.append(link)
+            if link not in existing_links:
+                added_attachment_names.append(attachment["file_name"])
+        links_to_trash = [
+            link for link in removed_links if link not in final_links
+        ]
+
+        try:
+            before, after = await asyncio.to_thread(
+                self._sheets.update_user_request,
+                request_id,
+                telegram_id,
+                values,
+                final_links,
+            )
+        except GoogleIntegrationError:
+            if added_links:
+                logger.error(
+                    "Attachments for request %s were uploaded, but the "
+                    "Google Sheets update did not complete.",
+                    request_id,
+                )
+            raise
+
+        changed = (
+            before.name != after.name
+            or before.task_description != after.task_description
+            or before.budget != after.budget
+            or before.deadline != after.deadline
+            or before.contact_method != after.contact_method
+            or before.phone != after.phone
+            or before.email != after.email
+            or before.telegram_username != after.telegram_username
+            or before.attachment_links != after.attachment_links
+        )
+        if not changed:
+            return RequestEditResult(
+                changed=False,
+                owner_notified=False,
+                removed_attachment_names=(),
+                attachment_cleanup_failures=(),
+            )
+
+        removed_names: list[str] = []
+        cleanup_failures: list[str] = []
+        for index, link in enumerate(links_to_trash, start=1):
+            try:
+                name = await asyncio.to_thread(
+                    self._drive.trash_request_attachment,
+                    request_id,
+                    link,
+                )
+            except GoogleIntegrationError as error:
+                logger.error(
+                    "Could not move removed attachment %s for request %s "
+                    "to Drive trash (%s).",
+                    index,
+                    request_id,
+                    type(error).__name__,
+                )
+                cleanup_failures.append(f"вложение {index}")
+            else:
+                removed_names.append(name)
+
+        notification = format_owner_edit_notification(
+            before,
+            after,
+            added_attachments=added_attachment_names,
+            removed_attachments=removed_names,
+            attachment_cleanup_failures=cleanup_failures,
+        )
+        try:
+            await asyncio.wait_for(
+                bot.send_message(self._owner_telegram_id, notification),
+                timeout=15,
+            )
+        except Exception as error:
+            logger.warning(
+                "Owner edit notification for request %s failed (%s).",
+                request_id,
+                type(error).__name__,
+            )
+            owner_notified = False
+        else:
+            owner_notified = True
+        return RequestEditResult(
+            changed=True,
+            owner_notified=owner_notified,
+            removed_attachment_names=tuple(removed_names),
+            attachment_cleanup_failures=tuple(cleanup_failures),
+        )
 
     async def sync_owner_notifications(self, bot: TelegramFileClient) -> None:
         requests = await asyncio.to_thread(
