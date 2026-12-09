@@ -710,6 +710,14 @@ class GoogleSheetsClient:
                 and isinstance(value.get("userEnteredValue"), str)
             )
 
+        missing_statuses = [
+            status
+            for status, label in STATUS_LABELS.items()
+            if label not in existing_labels
+        ]
+        if not missing_statuses:
+            return
+
         requests: list[dict[str, object]] = [
             {
                 "repeatCell": {
@@ -730,9 +738,8 @@ class GoogleSheetsClient:
                 }
             }
         ]
-        for status, label in STATUS_LABELS.items():
-            if label in existing_labels:
-                continue
+        for status in missing_statuses:
+            label = STATUS_LABELS[status]
             red, green, blue = STATUS_COLORS[status]
             requests.append(
                 {

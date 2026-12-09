@@ -1,3 +1,4 @@
+import logging
 import os
 import tempfile
 from pathlib import Path
@@ -14,6 +15,8 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from tg_request_bot.config import Settings
 
 from .errors import GoogleIntegrationError
+
+logger = logging.getLogger(__name__)
 
 _DRIVE_SCOPES = ("https://www.googleapis.com/auth/drive.file",)
 _SHEETS_SCOPES = ("https://www.googleapis.com/auth/spreadsheets",)
@@ -57,11 +60,18 @@ def build_google_drive_service(settings: Settings) -> Resource:
             )
         try:
             credentials.refresh(Request())
-            _save_credentials(settings.google_drive_oauth_token_file, credentials)
         except (GoogleAuthError, OSError, ValueError) as error:
             raise GoogleIntegrationError(
                 "Could not refresh the Google Drive OAuth token."
             ) from error
+        try:
+            _save_credentials(settings.google_drive_oauth_token_file, credentials)
+        except (OSError, ValueError) as error:
+            logger.warning(
+                "Could not persist the refreshed Google Drive OAuth token (%s). "
+                "The in-memory token will be used for this run.",
+                type(error).__name__,
+            )
 
     return build(
         "drive",
