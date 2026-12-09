@@ -162,50 +162,19 @@ uv run python -m compileall -q src tests
 
 ## VPS и дополнительные документы
 
-На сервере Ubuntu бот запускается как systemd-служба `tg-request-bot.service`. В этой конфигурации `WorkingDirectory` — `/opt/tg_bot_1`, а `ExecStart` — `/opt/tg_bot_1/venv/bin/tg-request-bot`. Это тот же консольный запускатель для точки входа `src/tg_request_bot/main.py`. systemd передаёт переменные из `/etc/tg-request-bot/tg-request-bot.env`, перезапускает процесс при сбое и запускает его после перезагрузки сервера.
+На текущем VPS владельца служба `tg-request-bot.service` работает от `root`, использует каталог `/opt/tg_bot_1`, файл настроек `/opt/tg_bot_1/.env` и команду `/opt/tg_bot_1/venv/bin/tg-request-bot`. После обновления кода из GitHub службу необходимо перезапустить, иначе уже работающий процесс продолжит использовать загруженную ранее версию программы.
 
-Если systemd-служба уже установлена на VPS, запустить бота можно командой:
-
-```sh
-sudo systemctl start tg-request-bot.service
-sudo systemctl status --no-pager tg-request-bot.service
-```
-
-Чтобы служба запускалась автоматически после перезагрузки сервера, включите её:
+Перезапустить и проверить текущую службу можно так:
 
 ```sh
-sudo systemctl enable --now tg-request-bot.service
-```
-
-Если код уже загружен в `/opt/tg_bot_1`, зависимости установлены, OAuth-токен Drive и файл настроек размещены согласно [инструкции по VPS](project-docs/VPS_DEPLOYMENT.md), но unit ещё не установлен, выполните:
-
-```sh
-sudo install -o root -g root -m 0644 \
-  /opt/tg_bot_1/deploy/systemd/tg-request-bot.service \
-  /etc/systemd/system/tg-request-bot.service
-sudo systemd-analyze verify /etc/systemd/system/tg-request-bot.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now tg-request-bot.service
-sudo systemctl status --no-pager tg-request-bot.service
-```
-
-Для просмотра журнала используйте `sudo journalctl -u tg-request-bot.service -f`; остановить бота можно командой `sudo systemctl stop tg-request-bot.service`, а перезапустить — `sudo systemctl restart tg-request-bot.service`.
-
-Чтобы опубликовать новые изменения, сначала отправьте проверенный коммит в GitHub из локальной копии командой `git push origin main`. Затем на VPS проверьте состояние репозитория и обновите код:
-
-```sh
-cd /opt/tg_bot_1
-git status --short
-git fetch origin
-git status -sb
-git pull --ff-only origin main
-sudo env UV_PROJECT_ENVIRONMENT=/opt/tg_bot_1/venv \
-  /opt/uv/bin/uv sync --frozen --no-dev
 sudo systemctl restart tg-request-bot.service
 sudo systemctl status --no-pager tg-request-bot.service
+sudo journalctl -u tg-request-bot.service -n 100 --no-pager
 ```
 
-Если `git status --short` показывает изменённые отслеживаемые файлы или ветки разошлись, остановитесь и сначала разберитесь с состоянием; не используйте принудительный сброс. Не загружайте в GitHub `.env`, JSON-ключ сервисного аккаунта или OAuth-токен. На VPS эти файлы должны находиться вне репозитория и быть доступны только сервисному пользователю. Команда `/admin` доступна только Telegram ID из `OWNER_TELEGRAM_ID`. Подробный порядок первоначальной настройки, безопасного хранения секретов и обновлений смотрите в [инструкции по VPS](project-docs/VPS_DEPLOYMENT.md).
+Команда `/admin` доступна только Telegram ID из `OWNER_TELEGRAM_ID`. Подробный порядок проверок в VS Code, коммита и push в GitHub, обновления VPS, перезапуска службы и проверки панели дан в [инструкции по VPS](project-docs/VPS_DEPLOYMENT.md).
+
+Файл `deploy/systemd/tg-request-bot.service` описывает отдельный, более защищённый вариант установки: сервисный пользователь `tg-request-bot` и конфигурация в `/etc/tg-request-bot/`. Он не совпадает с текущей службой владельца; не устанавливайте его поверх работающего unit без отдельной миграции.
 
 - [Архитектура](project-docs/ARCHITECTURE.md)
 - [Текущее состояние проекта](project-docs/CURRENT_STATUS.md)

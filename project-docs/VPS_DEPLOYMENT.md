@@ -1,6 +1,10 @@
 # Развёртывание и обновление на VPS
 
-Инструкция описывает текущую версию бота: проект в `/opt/tg_bot_1`, виртуальное окружение `venv/`, Telegram Long Polling, Google Sheets через сервисный аккаунт и Google Drive через OAuth владельца. Секреты и рабочие данные хранятся отдельно от GitHub.
+Инструкция описывает проект в `/opt/tg_bot_1`, виртуальное окружение `venv/`, Telegram Long Polling, Google Sheets через сервисный аккаунт и Google Drive через OAuth владельца.
+
+**Текущая установка владельца VPS:** systemd запускает бота от `root`, читает `/opt/tg_bot_1/.env` и использует `/opt/tg_bot_1/venv/bin/tg-request-bot`. Для обычного обновления следуйте разделу 6 и не заменяйте установленный systemd unit. Файл `deploy/systemd/tg-request-bot.service` в репозитории — более защищённый вариант для новой установки/отдельного перехода: он использует пользователя `tg-request-bot` и EnvironmentFile в `/etc`. Не устанавливайте его поверх текущей службы без отдельной миграции конфигурации.
+
+`.env`, ключи Google, OAuth-токен и SQLite-база игнорируются Git. На текущем VPS `.env` находится внутри каталога проекта, поэтому особенно важно проверять список staged-файлов перед каждым коммитом.
 
 ## Как устроен запуск
 
@@ -220,41 +224,96 @@ sudo systemctl restart tg-request-bot.service
 sudo systemctl disable --now tg-request-bot.service
 ```
 
-## 6. Обновлять код из GitHub
+## 6. Полный цикл обновления: VS Code → GitHub → VPS
 
-Сначала внесите изменения в локальную копию проекта, запустите проверки, создайте коммит и отправьте его:
+Повторяйте этот порядок при каждом изменении. Не отправляйте `.env`, Google JSON-ключи, OAuth-токены, базу данных или `venv/` в GitHub.
 
-```sh
+### 6.1 Проверить и отправить изменения из VS Code (Windows)
+
+Откройте PowerShell в корне проекта:
+
+```powershell
+Set-Location C:\Users\greed\Desktop\proekt\tg_bot_1
+git status --short
 uv run pytest -q
 uv run python -m compileall -q src tests
-git add <нужные-файлы>
-git commit -m "Краткое описание изменения"
-git push origin main
+git diff --check
 ```
 
-На VPS конфигурация, ключи и база данных должны оставаться вне каталога репозитория. До обновления проверьте, что нет локальных изменений кода:
+Если проверки прошли, добавьте изменения и проверьте, что именно попадёт в коммит:
+
+```powershell
+git add -A
+git diff --cached --check
+git diff --cached --name-only
+git status --short
+```
+
+В списке не должно быть `.env`, `credentials/`, `secrets/`, `data/`, `venv/`, JSON-ключей или OAuth-токенов. `.gitignore` исключает обычные файлы конфигурации и данных, но всё равно всегда проверяйте staged-список. Если случайно добавили секретный файл, снимите его со staging, заменив `ПУТЬ_К_ФАЙЛУ` на фактический путь:
+
+```powershell
+git restore --staged -- ПУТЬ_К_ФАЙЛУ
+```
+
+После проверки создайте коммит и отправьте ветку `main`:
+
+```powershell
+git commit -m "Кратко описать изменение"
+git push origin main
+git status -sb
+```
+
+Убедитесь, что push завершился без ошибки и ветка синхронизирована с `origin/main`. Если push отклонён, не используйте `--force`: сначала выполните `git fetch origin` и разберитесь с состоянием веток.
+
+### 6.2 Обновить код на текущем VPS
+
+Подключитесь к VPS и перейдите в каталог проекта:
 
 ```sh
+ssh root@АДРЕС_ВАШЕГО_VPS
 cd /opt/tg_bot_1
+```
+
+Перед загрузкой проверьте локальное состояние, затем получите сведения с GitHub:
+
+```sh
 git status --short
 git fetch origin
 git status -sb
 ```
 
-Если `git status --short` показывает изменённые отслеживаемые файлы, остановитесь и сохраните нужные изменения отдельно. Не используйте `git reset --hard` и не удаляйте файлы, чтобы «починить» pull. Если ветки разошлись или `git fetch` не прошёл, сначала решите вопрос с GitHub-аутентификацией и сравнением коммитов.
-
-Если рабочая копия чистая и GitHub обновлён:
+Если `git status --short` показывает изменённые отслеживаемые файлы, остановитесь и выясните, что менялось на сервере. Не используйте `git reset --hard` и не удаляйте файлы для исправления ситуации. Строка `?? venv/` означает локальное виртуальное окружение: не добавляйте и не удаляйте его; после обновления `.gitignore` оно игнорируется. Если рабочая копия чистая, а `status -sb` показывает `behind`, выполните:
 
 ```sh
 git pull --ff-only origin main
-sudo env UV_PROJECT_ENVIRONMENT=/opt/tg_bot_1/venv \
-  /opt/uv/bin/uv sync --frozen --no-dev
-sudo systemctl restart tg-request-bot.service
-sudo systemctl status --no-pager tg-request-bot.service
-sudo journalctl -u tg-request-bot.service -n 50 --no-pager
+git status --short
+git rev-parse --short HEAD
 ```
 
-`--ff-only` не создаёт merge-коммит и остановится, если локальная и удалённая ветки разошлись. Не обновляйте рабочий VPS командой `git pull`, пока не проверили этот статус.
+`git pull --ff-only` остановится, если локальная и удалённая ветки разошлись. После успешного обновления `git status --short` должен быть пустым, а `HEAD` — соответствовать свежей версии `origin/main`.
+
+### 6.3 Обновить виртуальное окружение и перезапустить бота
+
+Установите зависимости и текущую версию проекта из lock-файла в существующее окружение:
+
+```sh
+sudo env UV_PROJECT_ENVIRONMENT=/opt/tg_bot_1/venv \
+  /opt/uv/bin/uv sync --frozen --no-dev
+```
+
+Это использует существующий `venv/`; не удаляйте и не пересоздавайте его. Если `/opt/uv/bin/uv` отсутствует, остановитесь и проверьте установку `uv` по разделу 3, не заменяйте команду случайным `pip install`.
+
+Затем перезапустите установленную службу и проверьте её состояние и журнал:
+
+```sh
+sudo systemctl restart tg-request-bot.service
+sudo systemctl status --no-pager tg-request-bot.service
+sudo journalctl -u tg-request-bot.service -n 100 --no-pager
+```
+
+Нормальный результат — `active (running)` и запись `Start polling` без последующих ошибок запуска. После этого откройте бота в Telegram от имени владельца и отправьте `/admin`; откройте список и одну заявку. Изменение статуса уведомляет клиента, поэтому не нажимайте статусные кнопки на реальной заявке только ради проверки.
+
+Для обновления Python-кода не нужно выполнять `systemctl daemon-reload`: systemd unit текущей установки уже загружен отдельно в `/etc/systemd/system/`. Не копируйте поверх него `deploy/systemd/tg-request-bot.service`: этот файл предполагает другого пользователя и расположение `.env` в `/etc`. Если вы отдельно решите перейти на более защищённую конфигурацию, сначала перенесите секреты и проверьте права по разделам 4–5; это отдельная миграция, не обычное обновление кода.
 
 ## Если бот не запускается
 
@@ -265,7 +324,14 @@ sudo systemctl status tg-request-bot.service --no-pager
 sudo journalctl -u tg-request-bot.service -n 100 --no-pager
 ```
 
-Проверьте без вывода секретов, что нужные файлы существуют и читаются сервисом:
+Для текущей установки владельца проверьте наличие файла настроек и запускателя, не печатая содержимое `.env`:
+
+```sh
+sudo test -r /opt/tg_bot_1/.env && echo ".env доступен"
+sudo test -x /opt/tg_bot_1/venv/bin/tg-request-bot && echo "Запускатель доступен"
+```
+
+Для отдельной конфигурации с пользователем `tg-request-bot` проверяются другие пути:
 
 ```sh
 sudo -u tg-request-bot test -r /etc/tg-request-bot/tg-request-bot.env
@@ -281,9 +347,9 @@ sudo -u tg-request-bot test -x /opt/tg_bot_1/venv/bin/tg-request-bot
 - [ ] Репозиторий и запущенный коммит соответствуют нужной версии.
 - [ ] `venv/` создан из `uv.lock`, команда запуска существует.
 - [ ] systemd `WorkingDirectory` — `/opt/tg_bot_1`, `ExecStart` — `/opt/tg_bot_1/venv/bin/tg-request-bot`.
-- [ ] Сервис использует Telegram token, Google Sheet ID и пути к ключам из закрытого EnvironmentFile.
+- [ ] Текущая установка использует `/opt/tg_bot_1/.env`; при отдельной защищённой конфигурации — закрытый EnvironmentFile в `/etc/tg-request-bot/`.
 - [ ] JSON-ключ Sheets и OAuth token Drive не находятся в публикуемых Git-коммитах.
-- [ ] Сервис имеет доступ к Google Sheet и OAuth token file; база лежит в `/var/lib/tg-request-bot`.
+- [ ] Сервис имеет доступ к Google Sheet и OAuth token file; SQLite остаётся в настроенном `DATABASE_PATH`.
 - [ ] `systemctl status` показывает `active (running)`, бот отвечает на `/start`.
 - [ ] Владелец видит `/admin`, список заявок и действия смены статуса; обычный пользователь не имеет доступа к панели.
 - [ ] Проверено резервное копирование SQLite. Вложения хранятся в Google Drive, а не на диске VPS.
