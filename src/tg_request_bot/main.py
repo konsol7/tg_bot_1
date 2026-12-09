@@ -45,6 +45,7 @@ async def _run() -> None:
         name="request-sync-retries",
     )
     try:
+        await bot.delete_webhook(drop_pending_updates=True)
         await dispatcher.start_polling(bot)
     finally:
         retry_task.cancel()

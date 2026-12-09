@@ -208,10 +208,11 @@ class RequestSubmissionService:
         while True:
             try:
                 await self.sync_pending(bot)
-            except (RequestStoreError, sqlite3.Error) as error:
+            except Exception as error:
                 logger.error(
-                    "Request queue polling failed (%s).",
+                    "Request queue polling failed (%s): %s",
                     type(error).__name__,
+                    error,
                 )
             await asyncio.sleep(self._retry_interval_seconds)
 
@@ -327,8 +328,8 @@ class RequestSubmissionService:
         ):
             return
 
-        notification = format_owner_notification(request.payload)
         try:
+            notification = format_owner_notification(request.payload)
             await asyncio.wait_for(
                 bot.send_message(
                     self._owner_telegram_id,
