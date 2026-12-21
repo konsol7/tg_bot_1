@@ -39,6 +39,7 @@ def _reply_keyboard(labels: tuple[str, ...]) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=buttons,
         resize_keyboard=True,
+        is_persistent=True,
         one_time_keyboard=False,
         input_field_placeholder="Выберите вариант",
     )
@@ -68,6 +69,7 @@ def telegram_fallback_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=buttons,
         resize_keyboard=True,
+        is_persistent=True,
         one_time_keyboard=False,
         input_field_placeholder="Выберите способ связи",
     )
@@ -80,6 +82,7 @@ def phone_keyboard() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=MENU_LABEL)],
         ],
         resize_keyboard=True,
+        is_persistent=True,
         one_time_keyboard=False,
         input_field_placeholder="Введите номер или поделитесь контактом",
     )
