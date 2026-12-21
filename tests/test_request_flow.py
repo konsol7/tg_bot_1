@@ -24,12 +24,18 @@ from tg_request_bot.bot.handlers.request import (
     handle_task_description,
     handle_telegram_fallback,
     begin_request,
+    open_admin_menu,
     open_user_menu,
     start_request,
 )
 from tg_request_bot.bot.keyboards.main_menu import (
+    ADMIN_MENU_LABEL,
+    COLLAPSE_LABEL,
+    CREATE_REQUEST_LABEL,
+    HELP_LABEL,
     MENU_LABEL,
-    REQUEST_MENU_LABEL,
+    MY_REQUESTS_LABEL,
+    REQUEST_STATUS_LABEL,
 )
 from tg_request_bot.bot.states.request import RequestStates
 from tg_request_bot.services.request_flow import (
@@ -111,7 +117,7 @@ async def fill_to_contact(state: FSMContext, *, username: str | None = "client")
         state,
         test_settings,
     )
-    await begin_request(message(REQUEST_MENU_LABEL, username=username), state)
+    await begin_request(message(CREATE_REQUEST_LABEL, username=username), state)
     await handle_name(message("Анна", username=username), state)
     await handle_task_description(
         message("Нужен сайт для небольшой компании", username=username), state
@@ -194,11 +200,11 @@ async def test_owner_start_menu_includes_admin_button(
         button.text
         for row in keyboard.keyboard
         for button in row
-    ] == [MENU_LABEL]
+    ] == [ADMIN_MENU_LABEL]
 
 
 @pytest.mark.asyncio
-async def test_user_menu_preserves_draft_and_hides_admin_from_clients(
+async def test_user_menu_shows_user_buttons_and_hides_admin_for_clients(
     state: FSMContext,
     settings: Settings,
 ) -> None:
@@ -210,17 +216,21 @@ async def test_user_menu_preserves_draft_and_hides_admin_from_clients(
 
     assert await state.get_state() == RequestStates.name.state
     keyboard = response.answer.await_args.kwargs["reply_markup"]
-    callback_data = [
-        button.callback_data
-        for row in keyboard.inline_keyboard
+    button_texts = [
+        button.text
+        for row in keyboard.keyboard
         for button in row
     ]
-    assert "user:draft" in callback_data
-    assert "admin:menu" not in callback_data
+    assert CREATE_REQUEST_LABEL in button_texts
+    assert MY_REQUESTS_LABEL in button_texts
+    assert REQUEST_STATUS_LABEL in button_texts
+    assert HELP_LABEL in button_texts
+    assert COLLAPSE_LABEL in button_texts
+    assert ADMIN_MENU_LABEL not in button_texts
 
 
 @pytest.mark.asyncio
-async def test_owner_user_menu_includes_admin_panel(
+async def test_owner_user_menu_shows_user_buttons_without_admin(
     state: FSMContext,
     settings: Settings,
 ) -> None:
@@ -229,17 +239,38 @@ async def test_owner_user_menu_includes_admin_panel(
     await open_user_menu(response, state, settings)
 
     keyboard = response.answer.await_args.kwargs["reply_markup"]
-    callback_data = [
-        button.callback_data
-        for row in keyboard.inline_keyboard
+    button_texts = [
+        button.text
+        for row in keyboard.keyboard
         for button in row
     ]
-    assert "admin:menu" in callback_data
+    assert ADMIN_MENU_LABEL not in button_texts
+    assert CREATE_REQUEST_LABEL in button_texts
+
+
+@pytest.mark.asyncio
+async def test_owner_admin_menu_shows_admin_buttons(
+    state: FSMContext,
+    settings: Settings,
+) -> None:
+    response = message(ADMIN_MENU_LABEL, user_id=settings.owner_telegram_id)
+
+    await open_admin_menu(response, settings)
+
+    keyboard = response.answer.await_args.kwargs["reply_markup"]
+    button_texts = [
+        button.text
+        for row in keyboard.keyboard
+        for button in row
+    ]
+    assert "📥 Все заявки" in button_texts
+    assert "👥 Пользователи" in button_texts
+    assert COLLAPSE_LABEL in button_texts
 
 
 @pytest.mark.asyncio
 async def test_request_menu_button_starts_form(state: FSMContext) -> None:
-    response = message(REQUEST_MENU_LABEL)
+    response = message(CREATE_REQUEST_LABEL)
 
     await begin_request(response, state)
 
@@ -269,7 +300,7 @@ async def test_happy_path_collects_request_and_shows_review(state: FSMContext) -
 
 @pytest.mark.asyncio
 async def test_invalid_name_does_not_advance_the_dialog(state: FSMContext) -> None:
-    await begin_request(message(REQUEST_MENU_LABEL), state)
+    await begin_request(message(CREATE_REQUEST_LABEL), state)
     invalid = message("  ")
 
     await handle_name(invalid, state)

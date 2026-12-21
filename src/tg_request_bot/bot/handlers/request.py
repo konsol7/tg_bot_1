@@ -11,18 +11,30 @@ from aiogram.types import CallbackQuery, Message
 
 from tg_request_bot.integrations.errors import GoogleIntegrationError
 from tg_request_bot.bot.keyboards.admin import (
+    admin_menu_keyboard,
     admin_panel_keyboard,
     admin_request_keyboard,
     admin_requests_keyboard,
 )
 from tg_request_bot.bot.keyboards.main_menu import (
     ADMIN_MENU_LABEL,
+    ALL_REQUESTS_LABEL,
+    COLLAPSE_LABEL,
+    COMPLETED_REQUESTS_LABEL,
+    CREATE_REQUEST_LABEL,
+    HELP_LABEL,
+    IN_PROGRESS_REQUESTS_LABEL,
     MENU_LABEL,
-    REQUEST_MENU_LABEL,
+    MY_REQUESTS_LABEL,
+    NEW_REQUESTS_LABEL,
+    REQUEST_STATUS_LABEL,
+    SETTINGS_LABEL,
+    STATISTICS_LABEL,
+    USERS_LABEL,
     main_menu_keyboard,
+    user_menu_keyboard,
 )
 from tg_request_bot.bot.keyboards.user_menu import (
-    user_menu_keyboard,
     user_request_keyboard,
     user_requests_keyboard,
 )
@@ -70,6 +82,7 @@ from tg_request_bot.services.request_submission import (
     new_submission_timestamp,
 )
 from tg_request_bot.services.request_status import (
+    RequestStatus,
     STATUS_LABELS,
     parse_request_status,
 )
@@ -222,31 +235,6 @@ async def _begin_request_flow(message: Message, state: FSMContext) -> None:
     )
 
 
-async def _send_user_menu(
-    message: Message,
-    state: FSMContext,
-    settings: Settings,
-    *,
-    user_id: int | None = None,
-) -> None:
-    data = await state.get_data()
-    active_draft = (
-        await state.get_state() is not None
-        and not data.get("submitted_edit")
-    )
-    await message.answer(
-        "Выберите действие:",
-        reply_markup=user_menu_keyboard(
-            is_owner=(
-                user_id == settings.owner_telegram_id
-                if user_id is not None
-                else _is_owner(message, settings)
-            ),
-            has_draft=active_draft,
-        ),
-    )
-
-
 @router.message(CommandStart())
 async def start_request(
     message: Message,
@@ -254,23 +242,25 @@ async def start_request(
     settings: Settings,
     submission_service: RequestSubmissionService | None = None,
 ) -> None:
-    if _is_owner(message, settings):
+    is_owner = _is_owner(message, settings)
+    if is_owner:
         await message.answer(
-            "Здравствуйте! Откройте меню, чтобы посмотреть свои заявки "
-            "или перейти в панель администратора.",
-            reply_markup=main_menu_keyboard(),
+            "Здравствуйте! Откройте меню администратора, чтобы посмотреть "
+            "свои заявки или перейти в панель администратора.",
+            reply_markup=main_menu_keyboard(is_owner=True),
         )
         return
 
     if await state.get_state() is not None:
         await message.answer(
             "Вы уже начали работу с заявкой. Ваш текущий шаг сохранён.",
-            reply_markup=main_menu_keyboard(),
+            reply_markup=main_menu_keyboard(is_owner=False),
         )
         return
     if submission_service is None or message.from_user is None:
         await message.answer(
-            "Не удалось проверить ваши заявки. Попробуйте ещё раз позже."
+            "Не удалось проверить ваши заявки. Попробуйте ещё раз позже.",
+            reply_markup=main_menu_keyboard(is_owner=False),
         )
         return
     try:
@@ -283,14 +273,15 @@ async def start_request(
             type(error).__name__,
         )
         await message.answer(
-            "Не удалось проверить ваши заявки. Попробуйте ещё раз позже."
+            "Не удалось проверить ваши заявки. Попробуйте ещё раз позже.",
+            reply_markup=main_menu_keyboard(is_owner=False),
         )
         return
     if requests:
         await message.answer(
-            "С возвращением! Нажмите «Меню», чтобы посмотреть или "
+            "С возвращением! Нажмите «☰ Меню», чтобы посмотреть или "
             "отредактировать свои заявки.",
-            reply_markup=main_menu_keyboard(),
+            reply_markup=main_menu_keyboard(is_owner=False),
         )
         return
     try:
@@ -304,20 +295,21 @@ async def start_request(
         )
         await message.answer(
             "Не удалось проверить состояние предыдущей заявки. "
-            "Попробуйте ещё раз позже."
+            "Попробуйте ещё раз позже.",
+            reply_markup=main_menu_keyboard(is_owner=False),
         )
         return
     if has_pending:
         await message.answer(
             "Ваша заявка ещё синхронизируется с Google. Не отправляйте её "
-            "повторно; откройте «Меню» и проверьте позже.",
-            reply_markup=main_menu_keyboard(),
+            "повторно; откройте «☰ Меню» и проверьте позже.",
+            reply_markup=main_menu_keyboard(is_owner=False),
         )
         return
     await _begin_request_flow(message, state)
 
 
-@router.message(F.text == REQUEST_MENU_LABEL)
+@router.message(F.text == CREATE_REQUEST_LABEL)
 async def begin_request(
     message: Message,
     state: FSMContext,
@@ -356,12 +348,23 @@ async def open_user_menu(
     state: FSMContext,
     settings: Settings,
 ) -> None:
-    await _send_user_menu(message, state, settings)
+    data = await state.get_data()
+    active_draft = (
+        await state.get_state() is not None
+        and not data.get("submitted_edit")
+    )
+    draft_note = ""
+    if active_draft:
+        draft_note = "\n\nУ вас есть незавершённая заявка. Вы можете продолжить её заполнение."
+    await message.answer(
+        "Выберите действие:" + draft_note,
+        reply_markup=user_menu_keyboard(),
+    )
 
 
 @router.message(F.text == ADMIN_MENU_LABEL)
 @router.message(Command("admin"))
-async def open_admin_panel(
+async def open_admin_menu(
     message: Message,
     settings: Settings,
 ) -> None:
@@ -369,12 +372,373 @@ async def open_admin_panel(
         message.from_user is None
         or message.from_user.id != settings.owner_telegram_id
     ):
-        await message.answer("Панель доступна только владельцу бота.")
+        await message.answer(
+            "Административное меню доступно только владельцу бота.",
+            reply_markup=main_menu_keyboard(is_owner=False),
+        )
         return
     await message.answer(
-        "Панель владельца. Здесь можно посмотреть последние заявки "
-        "и изменить их статусы.",
-        reply_markup=admin_panel_keyboard(),
+        "Панель администратора. Здесь можно посмотреть заявки и "
+        "изменить их статусы.",
+        reply_markup=admin_menu_keyboard(),
+    )
+
+
+@router.message(F.text == COLLAPSE_LABEL)
+async def collapse_menu(
+    message: Message,
+    settings: Settings,
+) -> None:
+    is_owner = _is_owner(message, settings)
+    await message.answer(
+        "Меню свёрнуто.",
+        reply_markup=main_menu_keyboard(is_owner=is_owner),
+    )
+
+
+@router.message(F.text == MY_REQUESTS_LABEL)
+async def show_my_requests(
+    message: Message,
+    state: FSMContext,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    if submission_service is None or message.from_user is None:
+        await message.answer(
+            "Управление заявками не настроено.",
+            reply_markup=user_menu_keyboard(),
+        )
+        return
+    try:
+        requests = await submission_service.list_user_requests(
+            message.from_user.id
+        )
+    except GoogleIntegrationError as error:
+        logger.warning(
+            "Could not load user requests (%s).",
+            type(error).__name__,
+        )
+        await message.answer(
+            "Не удалось загрузить ваши заявки из Google Sheets.",
+            reply_markup=user_menu_keyboard(),
+        )
+        return
+    if not requests:
+        try:
+            has_pending = await submission_service.has_pending_request(
+                message.from_user.id
+            )
+        except (RequestStoreError, sqlite3.Error) as error:
+            logger.warning(
+                "Could not check pending requests (%s).",
+                type(error).__name__,
+            )
+            await message.answer(
+                "Не удалось проверить предыдущую заявку.",
+                reply_markup=user_menu_keyboard(),
+            )
+            return
+        if has_pending:
+            await message.answer(
+                "Заявка ещё синхронизируется с Google и появится в списке "
+                "после завершения. Отправлять её повторно не нужно.",
+                reply_markup=user_menu_keyboard(),
+            )
+        else:
+            await message.answer(
+                "У вас пока нет отправленных заявок.",
+                reply_markup=user_menu_keyboard(),
+            )
+        return
+    await message.answer(
+        "Ваши последние заявки. Нажмите на заявку, чтобы посмотреть "
+        "статус и подробности.",
+        reply_markup=user_requests_keyboard(requests, for_edit=False),
+    )
+
+
+@router.message(F.text == REQUEST_STATUS_LABEL)
+async def show_request_status(
+    message: Message,
+    state: FSMContext,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    """Показывает заявки пользователя со статусами (то же, что «Мои заявки»)."""
+    await show_my_requests(message, state, settings, submission_service)
+
+
+@router.message(F.text == HELP_LABEL)
+async def show_help(message: Message, settings: Settings) -> None:
+    is_owner = _is_owner(message, settings)
+    help_text = (
+        "Это бот для подачи заявок.\n\n"
+        "• «📝 Создать заявку» — оформить новую заявку.\n"
+        "• «📋 Мои заявки» — посмотреть свои заявки и их статусы.\n"
+        "• «🔎 Статус заявки» — проверить статус своих заявок.\n"
+        "• «ℹ️ Помощь» — эта справка.\n"
+        "• «⬅️ Свернуть меню» — скрыть клавиатуру, оставив только кнопку «☰ Меню».\n\n"
+        "При возникновении вопросов обратитесь к владельцу бота."
+    )
+    if is_owner:
+        help_text += (
+            "\n\nАдминистративные функции:\n"
+            "• «📥 Все заявки» — последние заявки всех пользователей.\n"
+            "• «🆕 Новые заявки» — заявки со статусом «Зарегистрирована».\n"
+            "• «⚙️ Заявки в работе» — заявки со статусом «В работе».\n"
+            "• «✅ Завершённые заявки» — заявки со статусом «Выполнена».\n"
+            "• «📊 Статистика», «👥 Пользователи», «⚙️ Настройки» — "
+            "административные разделы.\n"
+        )
+    await message.answer(
+        help_text,
+        reply_markup=(
+            admin_menu_keyboard() if is_owner else user_menu_keyboard()
+        ),
+    )
+
+
+def _require_owner(
+    message: Message, settings: Settings
+) -> bool:
+    return (
+        message.from_user is not None
+        and message.from_user.id == settings.owner_telegram_id
+    )
+
+
+@router.message(F.text == ALL_REQUESTS_LABEL)
+async def admin_all_requests(
+    message: Message,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    if not _require_owner(message, settings):
+        await message.answer(
+            "Административные функции доступны только владельцу бота.",
+            reply_markup=user_menu_keyboard(),
+        )
+        return
+    await _send_admin_request_list(
+        message,
+        submission_service,
+        limit=10,
+        title="Все заявки (последние 10):",
+    )
+
+
+@router.message(F.text == NEW_REQUESTS_LABEL)
+async def admin_new_requests(
+    message: Message,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    if not _require_owner(message, settings):
+        await message.answer(
+            "Административные функции доступны только владельцу бота.",
+            reply_markup=user_menu_keyboard(),
+        )
+        return
+    await _send_admin_request_list(
+        message,
+        submission_service,
+        limit=10,
+        status=RequestStatus.REGISTERED,
+        title="Новые заявки («Зарегистрирована»):",
+    )
+
+
+@router.message(F.text == IN_PROGRESS_REQUESTS_LABEL)
+async def admin_in_progress_requests(
+    message: Message,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    if not _require_owner(message, settings):
+        await message.answer(
+            "Административные функции доступны только владельцу бота.",
+            reply_markup=user_menu_keyboard(),
+        )
+        return
+    await _send_admin_request_list(
+        message,
+        submission_service,
+        limit=10,
+        status=RequestStatus.IN_PROGRESS,
+        title="Заявки в работе («В работе»):",
+    )
+
+
+@router.message(F.text == COMPLETED_REQUESTS_LABEL)
+async def admin_completed_requests(
+    message: Message,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    if not _require_owner(message, settings):
+        await message.answer(
+            "Административные функции доступны только владельцу бота.",
+            reply_markup=user_menu_keyboard(),
+        )
+        return
+    await _send_admin_request_list(
+        message,
+        submission_service,
+        limit=10,
+        status=RequestStatus.COMPLETED,
+        title="Завершённые заявки («Выполнена»):",
+    )
+
+
+@router.message(F.text == STATISTICS_LABEL)
+async def admin_statistics(
+    message: Message,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    if not _require_owner(message, settings):
+        await message.answer(
+            "Административные функции доступны только владельцу бота.",
+            reply_markup=user_menu_keyboard(),
+        )
+        return
+    if submission_service is None:
+        await message.answer(
+            "Статистика не настроена.",
+            reply_markup=admin_menu_keyboard(),
+        )
+        return
+    try:
+        requests = await submission_service.list_recent_requests(limit=10)
+    except GoogleIntegrationError as error:
+        logger.warning(
+            "Could not load admin statistics (%s).",
+            type(error).__name__,
+        )
+        await message.answer(
+            "Не удалось загрузить статистику из Google Sheets.",
+            reply_markup=admin_menu_keyboard(),
+        )
+        return
+    from collections import Counter
+
+    statuses = Counter(request.status for request in requests)
+    lines = ["Статистика по последним заявкам:"]
+    for status in RequestStatus:
+        label = STATUS_LABELS[status]
+        lines.append(f"• {label}: {statuses.get(status.value, 0)}")
+    lines.append(f"\nВсего: {len(requests)}")
+    await message.answer(
+        "\n".join(lines),
+        reply_markup=admin_menu_keyboard(),
+    )
+
+
+@router.message(F.text == USERS_LABEL)
+async def admin_users(
+    message: Message,
+    settings: Settings,
+    submission_service: RequestSubmissionService | None = None,
+) -> None:
+    if not _require_owner(message, settings):
+        await message.answer(
+            "Административные функции доступны только владельцу бота.",
+            reply_markup=user_menu_keyboard(),
+        )
+        return
+    if submission_service is None:
+        await message.answer(
+            "Список пользователей не настроен.",
+            reply_markup=admin_menu_keyboard(),
+        )
+        return
+    try:
+        requests = await submission_service.list_recent_requests(limit=10)
+    except GoogleIntegrationError as error:
+        logger.warning(
+            "Could not load users (%s).",
+            type(error).__name__,
+        )
+        await message.answer(
+            "Не удалось загрузить список пользователей из Google Sheets.",
+            reply_markup=admin_menu_keyboard(),
+        )
+        return
+    user_ids = {
+        request.telegram_id
+        for request in requests
+        if request.telegram_id
+    }
+    lines = ["Пользователи с заявками:"]
+    if user_ids:
+        lines.extend(f"• Telegram ID: {uid}" for uid in sorted(user_ids))
+    else:
+        lines.append("Нет пользователей с заявками.")
+    await message.answer(
+        "\n".join(lines),
+        reply_markup=admin_menu_keyboard(),
+    )
+
+
+@router.message(F.text == SETTINGS_LABEL)
+async def admin_settings(message: Message, settings: Settings) -> None:
+    if not _require_owner(message, settings):
+        await message.answer(
+            "Административные функции доступны только владельцу бота.",
+            reply_markup=user_menu_keyboard(),
+        )
+        return
+    await message.answer(
+        "Раздел настроек.\n"
+        "Токен бота и ID владельца задаются в переменных окружения "
+        "(BOT_TOKEN, OWNER_TELEGRAM_ID).\n"
+        "Изменения вступают в силу после перезапуска бота.",
+        reply_markup=admin_menu_keyboard(),
+    )
+
+
+async def _send_admin_request_list(
+    message: Message,
+    submission_service: RequestSubmissionService | None,
+    *,
+    limit: int,
+    status: RequestStatus | None = None,
+    title: str,
+) -> None:
+    if submission_service is None:
+        await message.answer(
+            "Управление заявками не настроено.",
+            reply_markup=admin_menu_keyboard(),
+        )
+        return
+    try:
+        requests = await submission_service.list_recent_requests(limit=limit)
+    except GoogleIntegrationError as error:
+        logger.warning(
+            "Could not load admin request list (%s).",
+            type(error).__name__,
+        )
+        await message.answer(
+            "Не удалось загрузить заявки из Google Sheets.",
+            reply_markup=admin_menu_keyboard(),
+        )
+        return
+    if status is not None:
+        requests = [
+            request
+            for request in requests
+            if request.status == status.value
+        ]
+    if not requests:
+        await message.answer(
+            title + " Заявок не найдено.",
+            reply_markup=admin_menu_keyboard(),
+        )
+        return
+    await message.answer(
+        title + " Нажмите на заявку, чтобы посмотреть подробности и "
+        "изменить статус.",
+        reply_markup=admin_requests_keyboard(requests),
     )
 
 
@@ -385,13 +749,14 @@ async def cancel_request(
     settings: Settings,
 ) -> None:
     await state.clear()
+    is_owner = _is_owner(message, settings)
     await message.answer(
         (
-            "Действие отменено. Нажмите «Меню», чтобы открыть панель."
-            if _is_owner(message, settings)
-            else "Заполнение заявки отменено. Нажмите «Меню» для продолжения."
+            "Действие отменено. Нажмите «☰ Меню», чтобы открыть панель."
+            if is_owner
+            else "Заполнение заявки отменено. Нажмите «☰ Меню» для продолжения."
         ),
-        reply_markup=main_menu_keyboard(),
+        reply_markup=main_menu_keyboard(is_owner=is_owner),
     )
 
 
@@ -887,7 +1252,9 @@ async def handle_review(
             await state.clear()
             await message.answer(
                 "Редактирование отменено. Заявка не изменена.",
-                reply_markup=main_menu_keyboard(),
+                reply_markup=main_menu_keyboard(
+                    is_owner=_is_owner(message, settings)
+                ),
             )
             return
         if value == "Сохранить изменения":
@@ -934,14 +1301,18 @@ async def handle_review(
                 await message.answer(
                     "Срок редактирования истёк: заявку можно менять только "
                     "в течение 48 часов после отправки.",
-                    reply_markup=main_menu_keyboard(),
+                    reply_markup=main_menu_keyboard(
+                        is_owner=_is_owner(message, settings)
+                    ),
                 )
                 return
             except RequestEditNotAllowedError:
                 await state.clear()
                 await message.answer(
                     "Эта заявка недоступна для редактирования.",
-                    reply_markup=main_menu_keyboard(),
+                    reply_markup=main_menu_keyboard(
+                        is_owner=_is_owner(message, settings)
+                    ),
                 )
                 return
             except AttachmentValidationError as error:
@@ -986,7 +1357,12 @@ async def handle_review(
                     "\nНекоторые удалённые вложения убраны из заявки, но не "
                     "удалось переместить их в корзину Google Drive."
                 )
-            await message.answer(response, reply_markup=main_menu_keyboard())
+            await message.answer(
+                response,
+                reply_markup=main_menu_keyboard(
+                    is_owner=_is_owner(message, settings)
+                ),
+            )
             return
         await message.answer(
             "Выберите, сохранить изменения, продолжить редактирование "
@@ -1077,7 +1453,9 @@ async def handle_review(
             response = f"Заявка {request_id} сохранена. Спасибо!"
         await message.answer(
             response,
-            reply_markup=main_menu_keyboard(),
+            reply_markup=main_menu_keyboard(
+                is_owner=_is_owner(message, settings)
+            ),
         )
         await state.clear()
         return
@@ -1173,11 +1551,9 @@ async def handle_user_menu_callback(
         return
     parts = (callback.data or "").split(":", maxsplit=2)
     if parts == ["user", "menu"]:
-        await _send_user_menu(
-            message,
-            state,
-            settings,
-            user_id=callback.from_user.id,
+        await message.answer(
+            "Выберите действие:",
+            reply_markup=user_menu_keyboard(),
         )
         await callback.answer()
         return

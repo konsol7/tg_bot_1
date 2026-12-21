@@ -7,7 +7,7 @@ from aiogram.types import Chat, Message, User
 
 from tg_request_bot.bot.handlers.request import (
     handle_admin_panel_callback,
-    open_admin_panel,
+    open_admin_menu,
 )
 from tg_request_bot.services.request_admin import RequestSummary
 
@@ -48,10 +48,12 @@ async def test_admin_command_is_owner_only() -> None:
         answer=AsyncMock(),
     )
 
-    await open_admin_panel(message, SimpleNamespace(owner_telegram_id=123))
+    await open_admin_menu(message, SimpleNamespace(owner_telegram_id=123))
 
-    message.answer.assert_awaited_once_with(
-        "Панель доступна только владельцу бота."
+    message.answer.assert_awaited_once()
+    assert (
+        "доступно только владельцу бота."
+        in message.answer.await_args.args[0]
     )
 
 
@@ -62,13 +64,22 @@ async def test_owner_admin_command_opens_panel() -> None:
         answer=AsyncMock(),
     )
 
-    await open_admin_panel(message, SimpleNamespace(owner_telegram_id=123))
+    await open_admin_menu(message, SimpleNamespace(owner_telegram_id=123))
 
     response = message.answer.await_args
-    assert "Панель владельца" in response.args[0]
-    assert response.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == (
-        "admin:list"
-    )
+    assert "Панель администратора" in response.args[0]
+    keyboard = response.kwargs["reply_markup"]
+    button_texts = [
+        button.text
+        for row in keyboard.keyboard
+        for button in row
+    ]
+    assert "📥 Все заявки" in button_texts
+    assert "admin:list" not in [
+        getattr(button, "callback_data", None)
+        for row in getattr(keyboard, "inline_keyboard", [])
+        for button in row
+    ]
 
 
 @pytest.mark.asyncio
